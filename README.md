@@ -60,7 +60,7 @@ b.flush()
 | 의도 | 헬퍼 | 시각 |
 |---|---|---|
 | 표지 | `cover()` | 템플릿 표지 텍스트 교체 (date 자동 yyyy.mm.dd) |
-| 자유 헤더 | `start_slide()` | eyebrow + 22pt 헤더 |
+| 자유 헤더 | `start_slide()` | 주제 첫 장은 오렌지 막대 + 22pt 제목, 이어지는 장(같은 eyebrow 또는 `topic_start=False`)은 아이브로우만. 내용 시작 y는 `b.content_top` |
 | 카드 | `card()` | label(accent 오렌지) + title + body(9pt) |
 | 단계 흐름 | `flow_step()` | 번호 박스 + 단계 설명 |
 | 비교 행 | `compare_pair()` | y만 지정, 가로 자동 배치 |
@@ -88,7 +88,7 @@ V3 리치 블록 데모: `python3 spigen-slides/examples/demo_v3_build.py dark` 
 - **마진 48 / 12 컬럼 그리드**
 - **폰트 위계**: 22 / 10.5 / 8 (FONT_HIERARCHY 강제)
 - **컬러**: 오렌지 슬라이드당 2회 이내 (eyebrow 제외), dim/fg/accent 토큰만 사용
-- **헤더 좌측 정렬**: x=48
+- **헤더**: 제목은 왼쪽(x=40), 아이브로우는 오른쪽 위에 오른쪽 정렬, 제목 위 왼쪽에 고정 크기 오렌지 막대(18.6×2.8pt). 제목과 막대는 주제 첫 장에만
 - **80/20 소울 원칙**: 80% 토큰·컴포넌트 규칙 준수 + 20% 차별점 1가지
 
 ## 검수
