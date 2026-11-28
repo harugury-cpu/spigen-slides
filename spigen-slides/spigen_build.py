@@ -113,6 +113,25 @@ KPI_TASKS_TITLE     = "guide_kpi_key_tasks_light_title"
 KPI_TASKS_TBL       = "guide_kpi_key_tasks_light_kpi_task_tbl"
 
 
+# ── 콘텐츠 슬라이드 헤더 좌표 (pt) ────────────────────────────────
+# 2026-11-28 사용자가 손으로 고친 사본 7장 실측 기준.
+#   제목 글상자: x=40, w=640 (오른쪽 끝 680). eyebrow 줄이 있으면 y=46 h=26, 없으면 y=20 h=38.
+#   eyebrow: 제목과 같은 오른쪽 끝(680)에 오른쪽 정렬, y=32 h=10.
+#   주제 막대: 제목 글자 왼쪽 끝(글상자 x + 안쪽 여백)에서 시작하는 고정 크기 accent 사각형.
+#             제목 길이·크기와 무관하게 항상 같은 크기·위치.
+HDR_TITLE_X, HDR_TITLE_W = 40, 640
+HDR_TEXT_INSET = 7.2            # Google Slides 글상자 기본 좌우 안쪽 여백
+HDR_TITLE_ROW = (46, 26)        # (y, h) — eyebrow 줄(막대 포함)이 있을 때
+HDR_TITLE_ONLY = (20, 38)       # (y, h) — eyebrow 줄이 없을 때
+HDR_EYEBROW_W = 320
+HDR_EYEBROW = (HDR_TITLE_X + HDR_TITLE_W - HDR_EYEBROW_W, 32, HDR_EYEBROW_W, 10)
+HDR_TOPIC_BAR = (HDR_TITLE_X + HDR_TEXT_INSET, 37.1, 18.6, 2.8)
+# 내용 시작 y (b.content_top) — 제목이 있는 장은 콘텐츠 영역 시작(100),
+# 제목이 없는 장(주제가 이어지는 장)은 제목 자리(46)부터. 아래 끝은 어느 쪽이든 373.
+HDR_CONTENT_TOP = 100
+HDR_CONTENT_TOP_NO_TITLE = HDR_TITLE_ROW[0]
+
+
 def _uid():
     return "ob_" + uuid.uuid4().hex[:12]
 
@@ -253,6 +272,8 @@ class SpigenBuilder:
         self.c = COLORS[theme]
         self.reqs = []
         self._n = 0
+        self._last_eyebrow = None   # 직전 콘텐츠 슬라이드의 eyebrow (None = 아직 없음)
+        self.content_top = HDR_CONTENT_TOP   # 현재 장의 내용 시작 y (헤더 함수가 장마다 갱신)
         self.template = template
 
         # KPI 모드 — V6.1.1: cover + KPI 시트 element OID 자동 매핑
@@ -497,10 +518,16 @@ class SpigenBuilder:
         }
 
     def _next(self):
-        """콘텐츠 슬라이드용 (oid, idx) 반환 후 카운터 증가."""
+        """콘텐츠 슬라이드용 (oid, idx) 반환 후 카운터 증가.
+
+        모든 콘텐츠 슬라이드가 여기를 지나므로, eyebrow 없는 슬라이드가 끼면
+        직전 eyebrow 기록을 비운다 (_make_slide_with_header가 자기 eyebrow로 다시 채움).
+        """
         oid = _uid()
         idx = 1 + self._n   # 커버(0) 뒤에 순서대로 삽입
         self._n += 1
+        self._last_eyebrow = ""
+        self.content_top = HDR_CONTENT_TOP
         return oid, idx
 
     # ── 기본 프리미티브 ────────────────────────────────────────────
@@ -921,7 +948,7 @@ class SpigenBuilder:
         self._text(nb, no_body)
         self._style(nb, 13)
 
-    def checklist(self, heading, items, eyebrow=""):
+    def checklist(self, heading, items, eyebrow="", topic_start=None):
         """체크리스트 슬라이드: 헤더 + 항목 목록.
 
         V5.9: 헤더 생성을 _make_slide_with_header로 통일 — 좌표 일관성 자동 보장.
@@ -929,9 +956,11 @@ class SpigenBuilder:
         Args:
             heading: 22pt 슬라이드 타이틀
             items: [(label, done), ...]
-            eyebrow: 타이틀 위 8pt ORANGE 메타 (선택)
+            eyebrow: 오른쪽 위 8pt accent 메타 (선택)
+            topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
-        oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow)
+        oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
+                                           topic_start=topic_start)
 
         # V5.7: 콘텐츠 시작 y=100, 끝 y=373 (위·아래 32pt 빈 여백 대칭)
         content_y_start = 100
@@ -957,7 +986,7 @@ class SpigenBuilder:
             # V5.8: card title 위계(10.5)와 일관 (13→10.5)
             self._style(txt, 10.5, color=self.c["dim"] if done else self.c["fg"])
 
-    def numbered_steps(self, heading, items, eyebrow=""):
+    def numbered_steps(self, heading, items, eyebrow="", topic_start=None):
         """순서 안내 슬라이드 — 01-NN 숫자 라벨 + 항목 텍스트.
 
         의도: "이 순서대로 따라해라". checklist(점검)와 의도 분리.
@@ -973,9 +1002,11 @@ class SpigenBuilder:
             heading: 22pt 슬라이드 타이틀
             items: [label, ...] 또는 [(label, done), ...]
                 done은 호환 위해 받지만 무시 (모두 활성 라벨)
-            eyebrow: 타이틀 위 8pt ORANGE 메타 (선택)
+            eyebrow: 오른쪽 위 8pt accent 메타 (선택)
+            topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
-        oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow)
+        oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
+                                           topic_start=topic_start)
         content_y_start = 100
         content_y_end = 373
         n = max(len(items), 1)
@@ -1067,49 +1098,78 @@ class SpigenBuilder:
         })
         return oid
 
-    def _make_slide_with_header(self, heading="", eyebrow=""):
+    def _make_slide_with_header(self, heading="", eyebrow="", topic_start=None):
         """V5.9 단일 진입점 — 모든 슬라이드 생성의 공통 헤더 함수.
 
         모든 콘텐츠 슬라이드 메서드 (start_slide / checklist / conclusion 등)는
         이 함수를 호출해서 헤더 좌표·폰트·여백 일관성 자동 보장.
 
-        좌표 토큰: spigen_tokens.HEADER 참조
-        - eyebrow: y=32, h=10, 8pt bold ORANGE, valign=MIDDLE
-        - title (with eyebrow): y=46, h=26, 22pt bold, valign=MIDDLE
-        - title (only):         y=20, h=38, 22pt bold, valign=MIDDLE
+        좌표: 모듈 상단 HDR_* 상수 (2026-11-28 사용자 수정본 실측)
+        - eyebrow: x=360 y=32 w=320 h=10, 8pt bold accent, 오른쪽 정렬(END)
+                   → 오른쪽 끝이 제목 글상자 오른쪽 끝(680)과 맞음
+        - 주제 막대: x=47.2 y=37.1 w=18.6 h=2.8 accent 사각형(테두리 없음)
+                   → 제목 글자 왼쪽 끝 위. 주제 첫 장의 제목 위에만 (제목이 없으면 막대도 없음).
+        - title (eyebrow 줄 있음): x=40 y=46 w=640 h=26, 22pt bold, valign=MIDDLE
+        - title (eyebrow 줄 없음): x=40 y=20 w=640 h=38, 22pt bold, valign=MIDDLE
+
+        장의 종류 (topic_start):
+            주제 첫 장   — eyebrow + 막대 + 제목. 내용은 content_top=100부터.
+            이어지는 장  — eyebrow만. heading을 받아도 제목·막대를 그리지 않음.
+                           내용은 제목 자리 content_top=46부터.
+            eyebrow 없는 장 — 기존대로 제목만(y=20), 막대 없음.
+            None(기본) — eyebrow가 직전 콘텐츠 장과 다르면 첫 장, 같으면 이어지는 장.
+                         eyebrow가 비면 eyebrow 없는 장.
+            True/False — 자동 판단보다 우선. True=첫 장(eyebrow가 없어도 제목을 y=46으로 내려
+                         막대 자리를 만듦), False=이어지는 장.
+
+        self.content_top: 이 장의 내용 시작 y — 제목이 그려진 장 100, 제목이 없는 장 46.
 
         반환: 슬라이드 OID
         """
+        prev_eyebrow = self._last_eyebrow or ""
         oid, idx = self._next()
         self._slide(oid, idx)
         self._bg(oid)
+        eyebrow_key = (eyebrow or "").strip()
+        if topic_start is None:
+            first = bool(eyebrow_key) and eyebrow_key != prev_eyebrow
+            continuing = bool(eyebrow_key) and eyebrow_key == prev_eyebrow
+        else:
+            first, continuing = bool(topic_start), not topic_start
+        draw_title = bool(heading) and not continuing
+        draw_bar = draw_title and first
         if eyebrow:
             eb = _uid()
-            self._shape(oid, eb, 40, 32, 320, 10)
+            self._shape(oid, eb, *HDR_EYEBROW)
             self._text(eb, eyebrow)
-            self._style(eb, 8, bold=True, color=self.c["accent"])
-            if heading:
-                h = _uid()
-                self._shape(oid, h, 40, 46, 640, 26)
-                self._text(h, heading)
-                self._style(h, 22, bold=True)
-        elif heading:
+            self._style(eb, 8, bold=True, color=self.c["accent"], align="END")
+        if draw_bar:
+            self._rect(oid, *HDR_TOPIC_BAR, self.c["accent"], self.c["accent"], weight=0)
+        if draw_title:
+            ty, th = HDR_TITLE_ROW if (eyebrow or draw_bar) else HDR_TITLE_ONLY
             h = _uid()
-            self._shape(oid, h, 40, 20, 640, 38)
+            self._shape(oid, h, HDR_TITLE_X, ty, HDR_TITLE_W, th)
             self._text(h, heading)
             self._style(h, 22, bold=True)
+        self.content_top = HDR_CONTENT_TOP if draw_title else HDR_CONTENT_TOP_NO_TITLE
+        self._last_eyebrow = eyebrow_key
         self._current_slide = oid
         return oid
 
-    def start_slide(self, heading="", eyebrow=""):
+    def start_slide(self, heading="", eyebrow="", topic_start=None):
         """자유 레이아웃 슬라이드 시작 — _make_slide_with_header 의 public 진입점.
 
-        eyebrow: 타이틀 위 8pt bold ORANGE 메타 (선택)
-        heading: 22pt bold 슬라이드 타이틀
+        eyebrow: 오른쪽 위 8pt bold accent 메타 (선택). 같은 주제의 장들은 같은 문자열로.
+        heading: 22pt bold 슬라이드 타이틀 (주제가 이어지는 장에서는 그리지 않음)
+        topic_start: 주제 첫 장 여부.
+            None = 직전 콘텐츠 장과 eyebrow가 다르면 첫 장(막대+제목), 같으면 이어지는 장(eyebrow만)
+            True·False = 강제
 
         반환: 슬라이드 OID. 이후 빌딩 블록(card/flow_step/compare_pair 등) 자유 호출.
+        내용 시작 y는 self.content_top (제목 있는 장 100 / 이어지는 장 46).
         """
-        return self._make_slide_with_header(heading=heading, eyebrow=eyebrow)
+        return self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
+                                            topic_start=topic_start)
 
     def card(self, x, y, w, h, title="", body="", label="", primary=False,
              emphasis=None, footer_label="", footer_body=""):
@@ -1431,7 +1491,8 @@ class SpigenBuilder:
         self._current_slide = oid
         return oid
 
-    def conclusion(self, metric, caption="", details=None, heading="", eyebrow=""):
+    def conclusion(self, metric, caption="", details=None, heading="", eyebrow="",
+                   topic_start=None):
         """결론 슬라이드 — mk_conclusion_detail 시트 양식 직접 재현.
 
         좌측: 큰 메트릭(56pt ORANGE) + 캡션(9pt dim)
@@ -1444,9 +1505,10 @@ class SpigenBuilder:
             caption:  메트릭 아래 작은 한두 줄 설명 (**굵게** 마크업 가능)
             details:  [{"label": "관리", "body": "...", "sub": "선택사항"}, ...] 최대 4개
             heading:  슬라이드 타이틀 (선택)
-            eyebrow:  타이틀 위 메타 (선택)
+            eyebrow:  오른쪽 위 메타 (선택)
+            topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
-        self.start_slide(heading=heading, eyebrow=eyebrow)
+        self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start)
         sid = self._current_slide
 
         # 좌측 큰 메트릭 (56pt ORANGE bold)
@@ -1809,14 +1871,15 @@ class SpigenBuilder:
             }
         })
 
-    def full_image(self, url, heading="", eyebrow="", caption=""):
+    def full_image(self, url, heading="", eyebrow="", caption="", topic_start=None):
         """이미지 중심 슬라이드 — 헤더(선택) + 콘텐츠 영역 가득 이미지.
 
         heading 없으면 풀블리드(720×405), 있으면 콘텐츠 영역(y=100~373)에 배치.
         caption: 이미지 아래 작은 출처/설명 (헤더 있는 경우만).
+        topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제 (헤더 있는 경우만).
         """
         if heading or eyebrow:
-            self.start_slide(heading=heading, eyebrow=eyebrow)
+            self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start)
             img_h = 273 - (14 if caption else 0)
             self.image(url, 48, 100, 624, img_h)
             if caption:
