@@ -282,3 +282,7 @@ gws slides presentations pages getThumbnail --params '{"presentationId":"<PID>",
 | `spigen_pid_guard.py` | in-place PID 안정성 확인 (expect-stable / assert-stable) |
 
 > 빌더 코드에는 과거의 카드형 헬퍼가 남아 있을 수 있으나, **이 문서는 그것들을 쓰지 않는다.** 화면은 위 그리기 프리미티브로 내용마다 새로 구성한다.
+
+## 배운 규칙
+(2026-10-30 harsh에서 옮김, 원진님 승인)
+- 슬라이드마다 내용에 맞는 구조(카드·표·선·타이포·큰 숫자)를 고르고, 원본 디테일과 테마(light/dark)를 보존한다.
