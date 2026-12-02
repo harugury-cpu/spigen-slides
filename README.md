@@ -2,7 +2,7 @@
 
 Google Slides 자동 생성을 위한 Claude Code 스킬 (Spigen 디자인 시스템 적용).
 
-현재 버전: **v2.3** — 앱스크립트 촬영 / 실물 촬영 / 기획 강화 / 디자인 자유 / 출력만 고정
+현재 버전: **v2.4** — 구글 공식 CLI(gwscli) 전환 / 앱스크립트 촬영 / 실물 촬영 / 기획 강화 / 디자인 자유 / 출력만 고정
 
 > Spigen Korea 패키지디자인팀 운영 저장소. 코드는 공개되어 있으나, 템플릿 복사와 슬라이드 생성은 사내 Google Workspace 계정 권한이 있어야 동작한다.
 
@@ -25,8 +25,8 @@ Google Slides 자동 생성을 위한 Claude Code 스킬 (Spigen 디자인 시�
    cp craft-design-rules.md ~/.claude/skills/
    ```
 
-3. 의존성: `gws` CLI (Google Workspace OAuth 인증 후 사용)
-   - 실물 촬영(선택): Node 18 이상(gws와 함께 설치됨) + Google Chrome 또는 Microsoft Edge. 추가 설치 없음
+3. 의존성: 구글 공식 Workspace CLI `gwscli` (처음 쓰는 PC는 스킬 첫 실행 때 AI가 설치·로그인을 안내 — `spigen-slides/SKILL.md` Step 0)
+   - 실물 촬영(선택): Node 18 이상 + Google Chrome 또는 Microsoft Edge
 
 4. Google Slides 템플릿 복사 권한 + 본인 템플릿 사용 시 `custom_template_id` 인자 전달
 
@@ -78,7 +78,7 @@ b.flush()
 | 이미지 (V3) | `image()` / `full_image()` | 스크린샷·제품 컷 증빙 |
 
 자세한 가이드는 `spigen-slides/SKILL.md` 참조.
-V3 리치 블록 데모: `python3 spigen-slides/examples/demo_v3_build.py dark` (gws 인증 필요, 실제 Slides 생성)
+V3 리치 블록 데모: `python3 spigen-slides/examples/demo_v3_build.py dark` (gwscli 로그인 필요, 실제 Slides 생성)
 
 ## 디자인 시스템
 
@@ -101,6 +101,13 @@ V3 리치 블록 데모: `python3 spigen-slides/examples/demo_v3_build.py dark` 
 → `spigen-slides-review` 스킬이 페르소나 검수 + 자동 검증 실행.
 
 ## 변경 이력
+
+### v2.4 (2026-12-02)
+- **구글 공식 CLI `gwscli`로 전환** — 2027-02-01부터 AI 에이전트는 Google Workspace를 공식 CLI·MCP로만 접근해야 해서, 커뮤니티 CLI `gws` 호출을 모두 `gwscli`로 바꿈(두 스킬의 `gws` 호출 0건)
+- 처음 쓰는 PC는 스킬 첫 실행 때 AI가 `gwscli` 설치·클라이언트 등록·로그인을 안내한다(사용자는 링크 열기와 허용만). 기존 `gws`는 다른 도구가 쓸 수 있어 지우지 않는다
+- 로컬 이미지는 PPTX로 묶어 Slides로 변환 업로드한 뒤 넣는다 — 링크 공개 0건(이전: 몇 초 링크 공개 후 해제). 긴 변 2046px로 저장됨
+- 요청 묶음을 개수(50)와 길이(24,000자) 둘 다로 나눈다(Windows 명령줄 길이 대비)
+- 리뷰 스킬의 덱 읽기·썸네일도 `gwscli`로 전환. macOS에서 검증, Windows는 미검증
 
 ### v2.3 (2026-12-02)
 - **앱스크립트 촬영** — 웹앱·사이드바·대화상자처럼 다른 주소의 액자(iframe) 안에 있는 화면도 찾아 누르고 입력한다(여러 겹 포함)
