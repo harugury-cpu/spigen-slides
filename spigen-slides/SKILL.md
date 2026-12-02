@@ -5,7 +5,7 @@ license: MIT
 metadata:
   category: productivity
   locale: ko-KR
-  phase: v2.3.0
+  phase: v2.4.0
 ---
 
 # spigen-slides (V2.1 — 기획 강화 / 디자인 자유 / 출력만 고정)
@@ -20,6 +20,7 @@ metadata:
 
 V2.2는 **실물 촬영**을 더했다 — 직접 봐야 믿기는 장면은 AI가 실제 화면을 찍어(스크린샷·짧은 영상) 장표에 넣는다(Step 2 촬영 제안 → Step 2.5).
 V2.3은 **앱스크립트 촬영**을 더했다 — 웹앱·사이드바 같은 액자 안 조작, 편집기는 다른 창에서 실행하고 시트만 녹화, 기다린 시간은 영상에서 자동으로 줄인다(Step 2.5 "앱스크립트 찍기").
+V2.4는 **구글 공식 CLI `gwscli`로 전환**했다 — 2027-02-01부터 AI는 Workspace를 공식 CLI·MCP로만 다뤄야 한다. 처음 쓰는 PC는 Step 0에서 1회 설정하고, 로컬 이미지는 링크 공개 없이 들어간다(PPTX 변환 경로).
 
 V2.1의 업데이트 범위는 **기획**이다. 더 많은 장식 규칙을 추가하는 것이 아니라, 빌드 전에 "이 덱이 무엇을 설득하는지", "각 장표가 왜 필요한지", "이 내용을 어떤 물리적 화면으로 보여줘야 하는지"를 더 엄격히 결정한다.
 
@@ -28,6 +29,7 @@ V2.1의 업데이트 범위는 **기획**이다. 더 많은 장식 규칙을 추
 ## 진행 흐름
 
 ```
+Step 0. gwscli 확인 (처음 쓰는 PC면 1회 설정)
 Step 1. 내용 수집
 Step 2. 덱 기획 게이트 작성 (+ 촬영 제안: 직접 봐야 믿기는 장면이 있을 때) → 사용자 승인
 Step 2.5 실물 촬영 → AI가 찍힌 화면을 직접 보고 확인   (촬영 제안이 승인된 경우만)
@@ -35,6 +37,44 @@ Step 3. 슬라이드별 브리프 작성 → 사용자 승인   ← 내용 충�
 Step 4. 빌드 (저수준 그리기 API로 자유 배치, 찍은 파일은 path로 삽입)
 Step 5. 썸네일 채점 (깨짐만 점검, 최대 1회 수정) → 링크 전달
 ```
+
+---
+
+## Step 0. 첫 실행 — gwscli 설정 (★ V2.4)
+
+이 스킬은 구글 공식 CLI `gwscli`로만 Slides·Drive를 다룬다. 빌드 전에 확인한다.
+
+```bash
+gwscli auth status < /dev/null        # 윈도우 PowerShell: gwscli auth status
+```
+
+- 범위 목록에 `drive.file`과 `presentations`가 있으면 통과 → Step 1.
+- 명령이 없거나(설치 안 됨), `No logged in user found.`(로그인 안 됨), 범위가 모자라면 사용자에게 한 줄로 이유를 말하고 **AI가 아래를 직접 실행한다**: "구글 정책 변경(2027-02-01부터 AI는 공식 CLI로만 접근)으로 1회 설정이 필요해요."
+
+1. **설치** (AI)
+   - 맥·리눅스: `curl -fsSL https://dl.google.com/workspace-cli/install.sh | bash` → `~/.local/bin/gwscli`
+   - 윈도우 PowerShell: `iex ((New-Object Net.WebClient).DownloadString('https://dl.google.com/workspace-cli/install.ps1'))` → `$HOME\bin\gwscli.exe`
+   - 지금 셸의 PATH에 안 잡히면 위 전체 경로로 부른다(빌더는 이 위치를 직접 찾는다).
+2. **클라이언트 만들기** (사용자) — 개인 모드 링크를 열어 준다:
+   `https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true`
+   - 상단 프로젝트는 예전 gws 때 쓰던 자기 GCP 프로젝트를 그대로 고른다(없으면 새로 만들기).
+   - 만든 뒤 JSON을 다운로드 폴더에 받는다.
+3. **클라이언트 등록** (AI) — 받은 JSON 경로로 실행한다:
+   - 맥·리눅스: `echo Y | gwscli auth setup --oauth_client_file=<파일>`
+   - 윈도우 PowerShell: `"Y" | gwscli auth setup --oauth_client_file=<파일>`
+   - 이 Y는 gwscli 자신의 토큰 초기화 확인이라 사람 승인과 다르다.
+   - `client_credentials.json`이 생겼는지 본다 — 맥 `~/Library/Application Support/gwscli/`, 윈도우 `%APPDATA%\gwscli\`, 리눅스 `~/.config/gwscli/`. 확인되면 다운로드한 JSON은 휴지통으로 보낸다.
+4. **로그인** (AI가 띄우고 사용자는 허용만) — `gwscli auth login drive slides`를 백그라운드로 실행하고, 출력된 URL을 브라우저로 연다(맥 `open "<URL>"`, 윈도우 `start "" "<URL>"`).
+   - 사용자는 계정을 고르고 허용만 누른다. "확인되지 않은 앱" 경고가 뜨면 **고급 → 이동**.
+   - 끝나면 `gwscli auth status`로 범위를 다시 확인한다.
+5. **API 켜기** (호출 오류가 날 때만) — `Drive MCP API has not been used …`나 `slidesmcp` 오류가 나면 아래 페이지를 열어 사용자에게 **사용 설정**을 누르게 한다. 프로젝트 id는 오류 문구에 있다. 개인 모드 링크가 자동으로 켜 주지 않은 실제 사례가 있었다.
+   - `https://console.cloud.google.com/apis/library/drivemcp.googleapis.com?project=<프로젝트>`
+   - `https://console.cloud.google.com/apis/library/slidesmcp.googleapis.com?project=<프로젝트>`
+
+- AI는 비밀번호·인증 코드를 입력하지 않는다.
+- 예전 `gws`는 지우지 않는다(다른 도구가 쓸 수 있다).
+- 빌더·리뷰 스크립트가 "gwscli 1회 설정이 필요합니다"로 멈추면 이 절차로 돌아온다.
+- 직접 부르는 gwscli 명령은 `< /dev/null`을 붙인다(확인 질문에서 멈추지 않게).
 
 ---
 
@@ -145,8 +185,8 @@ node $SK login https://…  /  node $SK login-done  /  node $SK forget-login
 - **시간 트리거로 도는 함수**는 실제로는 아무도 편집기를 보지 않는다 → 결과가 나타나는 화면(시트 등)을 `main` 창에서 녹화하고, 실행은 `{"tab": "editor"}` 다른 창에서 한다. 기다리는 동안 안 바뀐 구간은 영상에서 자동으로 줄어든다(실측: 실제 147초 → 영상 2.6초).
 - **편집기 조작**(한국어 화면 기준): 파일 `{"text": "파일명.gs"}` → 함수 선택 칸 `[aria-label='실행할 함수 선택']` → `{"text": "함수명", "within": "[aria-label='실행할 함수 선택']"}` → 실행 `button[aria-label='선택한 기능 실행']`(글자 "실행"은 왼쪽 '실행 기록' 메뉴에도 있다) → `{"waitFor": {"text": "실행이 완료됨"}, "timeout": 400000}`.
 - **실제로 나가는 알림 줄을 촬영 동안만 끄기**: 편집기 클릭(`.monaco-editor .view-lines`) → `Mod+f` → 줄 글자 입력 → `Enter`·`Escape` → `Mod+/` → `Mod+s` → 다시 열어 `waitFor`로 주석 상태 확인. 되돌릴 때도 같은 순서 + 다시 열어 확인.
-- **시트 이동**: 이름 상자 `#t-name-box`에 셀 주소 + `Enter`(새 행이 들어올 자리가 화면에 오게). 셀은 그림으로 그려져 글자로 찾을 수 없다 → 결과는 녹화 프레임과 gws로 읽은 값으로 확인한다.
-- **시트 되돌리기**: 실행 전에 gws로 범위 값(필요하면 서식·입력 규칙)을 저장하고, 함수가 행을 끼워 넣었는지 비어 있던 행을 채웠는지 보고 되돌리는 방법을 고른다(빈 행을 채웠다면 행 삭제가 아니라 손대지 않은 빈 행과 같게 되돌린다). 마지막에 저장본과 같은지 비교한다.
+- **시트 이동**: 이름 상자 `#t-name-box`에 셀 주소 + `Enter`(새 행이 들어올 자리가 화면에 오게). 셀은 그림으로 그려져 글자로 찾을 수 없다 → 결과는 녹화 프레임과 `gwscli sheets get_values`로 읽은 값으로 확인한다(시트 권한이 없으면 Step 0의 4번 방식으로 `gwscli auth login sheets`를 한 번 더 받는다).
+- **시트 되돌리기**: 실행 전에 `gwscli sheets get_values`·`get_spreadsheet`로 범위 값(필요하면 서식·입력 규칙)을 저장하고, 함수가 행을 끼워 넣었는지 비어 있던 행을 채웠는지 보고 되돌리는 방법을 고른다(빈 행을 채웠다면 행 삭제가 아니라 손대지 않은 빈 행과 같게 되돌린다). 마지막에 저장본과 같은지 비교한다.
 - 실행 한 번에 부수 기록(API 호출 기록 시트, 실행 기록 등)이 남는지 코드를 읽어 촬영 제안의 "흔적·발송"에 적는다.
 
 ---
@@ -323,8 +363,8 @@ def build():
     b._vline(sid, 360, 120, 130, weight=0.5, color=b.c["border"]) # 세로 분할선
     # 사각형 (정말 묶음·강조가 필요할 때만 — 기본은 선·여백으로)
     b._rect(sid, 48, 120, 300, 120, b.c["surface"], b.c["border"], 0.4)
-    # 이미지 — 촬영한 로컬 파일(path) 또는 공개 URL. path는 덱 옆 "<덱 제목> — 촬영 파일" 폴더에 올리고,
-    # flush 순간에만 몇 초 링크 공개 → 삽입 → 바로 해제한다(Slides가 비공개 Drive 이미지를 못 가져와서). h 생략 시 원본 비율.
+    # 이미지 — 촬영한 로컬 PNG·JPEG(path) 또는 공개 URL. path는 flush 때 한 PPTX로 묶어 덱 옆 "<덱 제목> — 촬영 파일"
+    # 폴더에 Slides로 변환해 올리고("<덱 제목> — 이미지 원본", 비공개), 그 이미지 주소로 넣는다 — 링크 공개 없음. h 생략 시 원본 비율.
     b.image(path="capture/order_result.png", x=48, y=110, w=300)
     b.image(url="https://...", x=48, y=110, w=300, h=200)
     b.full_image(path="capture/board.png", heading="제목", eyebrow="DESIGN", caption="캡션")
@@ -350,16 +390,24 @@ if __name__ == "__main__":
 
 빌드 후 각 슬라이드 PNG를 받아 **직접 보고** 점검한다. "더 예쁘게"는 묻지 않는다 — 깨짐(요소 겹침, 캔버스/영역 넘침, 텍스트 잘림)만 본다. 발견 시 그 항목만 1회 수정하고 종료. 무한 수정 루프 금지.
 
-영상은 썸네일에 **빨간 X 상자**로 그려진다 — 정상이다(재생은 Slides 화면에서 된다). X 상자의 위치·크기만 깨짐 기준으로 본다.
+영상은 Drive가 처리를 마치기 전엔 썸네일에 **빨간 X 상자**로, 처리 뒤엔 영상 첫 화면으로 그려진다 — 둘 다 정상이다(재생은 Slides 화면에서 된다). 상자의 위치·크기만 깨짐 기준으로 본다.
 
 ```bash
-# 슬라이드 objectId 조회
-gws slides presentations get --params '{"presentationId":"<PID>","fields":"slides.objectId"}'
-# 페이지별 썸네일 URL
-gws slides presentations pages getThumbnail --params '{"presentationId":"<PID>","pageObjectId":"<SID>","thumbnailProperties.thumbnailSize":"LARGE"}'
+# 슬라이드 objectId 조회 (.content.slides[].objectId)
+gwscli slides read_presentation --presentationId <PID> --fields "slides.objectId" < /dev/null
+# 페이지별 썸네일 URL (.contentUrl — 몇 분 뒤 만료되니 받은 즉시 내려받는다)
+gwscli slides read_slide_page_thumbnail --presentationId <PID> --pageId <SID> --thumbnailProperties '{"thumbnailSize":"LARGE"}' < /dev/null
 ```
 
 완료 보고: Google Slides URL 전달. (검증·검수는 별도 `spigen-slides-review` 스킬 — 사용자가 명시할 때만.)
+
+### 만든 파일 지우기 (사용자가 요청할 때만)
+
+빌드는 Drive 파일을 지우지 않는다. 덱·"— 촬영 파일" 폴더·"— 이미지 원본" 덱을 지워 달라고 하면 지울 파일 목록(이름·링크)을 사용자에게 보여 주고 **대화에서 승인받은 뒤에만** 하나씩 실행한다. `trash_file`은 매번 사람 확인을 요구한다 — 그 확인은 사용자 승인을 받은 파일에만 넣는다.
+
+```bash
+printf 'ALLOW_ONCE\n' | gwscli drive trash_file --fileId <id>
+```
 
 ---
 

@@ -2,7 +2,7 @@
 
 stat_row / bars / timeline / progress / badge / 강조 카드를 한 덱에서 시연한다.
 
-실행 (gws + Google 인증이 있는 본인 머신에서):
+실행 (gwscli 설치·로그인이 된 본인 머신에서 — SKILL.md 'Step 0. 첫 실행 — gwscli 설정'):
     python3 examples/demo_v3_build.py            # dark
     python3 examples/demo_v3_build.py light      # light
 

@@ -71,7 +71,7 @@ Stage3 컴포넌트 매핑 브리프:
 {{COMPONENT_BRIEF}}
 
 먼저 아래 명령으로 슬라이드 데이터를 읽어라:
-  gws slides presentations get --params '{"presentationId":"{{PRESENTATION_ID}}"}' 2>/dev/null
+  gwscli slides read_presentation --presentationId {{PRESENTATION_ID}} < /dev/null   (결과 JSON의 `.content` 아래가 슬라이드 데이터)
 
 아래 5가지를 검수한다.
 
@@ -136,7 +136,7 @@ Stage3 컴포넌트 매핑 브리프:
 ## 1단계: 데이터 수집
 
 **A. 슬라이드 데이터 읽기**
-  gws slides presentations get --params '{"presentationId":"{{PRESENTATION_ID}}"}' 2>/dev/null
+  gwscli slides read_presentation --presentationId {{PRESENTATION_ID}} < /dev/null   (결과 JSON의 `.content` 아래가 슬라이드 데이터)
 
 **B. 자동 검증 실행 (필수 — 생략 불가)**
   python3 ~/.agents/skills/spigen-slides-review/spigen_verify.py {{PRESENTATION_ID}}
@@ -221,7 +221,7 @@ spigen_verify.py 결과:
 ⚠️ 이 검수는 PASS/FAIL 판정을 내리지 않는다. 피드백만 제공한다.
 
 먼저 아래 명령으로 슬라이드 텍스트를 읽어라:
-  gws slides presentations get --params '{"presentationId":"{{PRESENTATION_ID}}"}' 2>/dev/null
+  gwscli slides read_presentation --presentationId {{PRESENTATION_ID}} < /dev/null   (결과 JSON의 `.content` 아래가 슬라이드 데이터)
 
 기획 과정, 사용자 지시, 대화 맥락은 일절 참조하지 않는다.
 

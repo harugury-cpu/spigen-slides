@@ -16,7 +16,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POSTGEN = os.path.join(HERE, "spigen_postgen_hook.py")
-GWS = shutil.which("gws") or ""
+sys.path.insert(0, HERE)
+from spigen_verify import gwscli  # noqa: E402  리뷰 스킬 공용 gwscli 호출 래퍼
 
 
 def root_for(presentation_id):
@@ -39,13 +40,6 @@ def save_manifest(presentation_id, data):
     path = manifest_path(presentation_id)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-def load_json_from_stdout(text):
-    idx = text.find("{")
-    if idx >= 0:
-        text = text[idx:]
-    return json.loads(text)
 
 
 def _norm_text(shape):
@@ -93,19 +87,7 @@ def normalize_presentation_for_hash(data):
 
 
 def current_presentation_hash(presentation_id):
-    if not GWS:
-        raise RuntimeError("gws 바이너리를 찾을 수 없습니다.")
-    res = subprocess.run(
-        [GWS, "slides", "presentations", "get",
-         "--params", json.dumps({"presentationId": presentation_id})],
-        capture_output=True, text=True,
-    )
-    try:
-        data = load_json_from_stdout(res.stdout)
-    except json.JSONDecodeError:
-        if res.returncode != 0:
-            raise RuntimeError(res.stderr.strip() or res.stdout.strip())
-        raise
+    data = gwscli(["slides", "read_presentation", "--presentationId", presentation_id], read=True)
     normalized = normalize_presentation_for_hash(data)
     raw = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -12,38 +12,19 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import urllib.request
 
 
-GWS = shutil.which("gws") or ""
 HERE = os.path.dirname(os.path.abspath(__file__))
 VERIFY = os.path.join(HERE, "spigen_verify.py")
+sys.path.insert(0, HERE)
+from spigen_verify import gwscli  # noqa: E402  리뷰 스킬 공용 gwscli 호출 래퍼
 
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
-
-
-def load_json_from_stdout(text):
-    idx = text.find("{")
-    if idx >= 0:
-        text = text[idx:]
-    return json.loads(text)
-
-
-def parse_gws_response(res):
-    stdout = (res.stdout or "").strip()
-    if stdout:
-        try:
-            return load_json_from_stdout(stdout)
-        except json.JSONDecodeError:
-            pass
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or stdout or "gws command failed")
-    return None
 
 
 def review_root(presentation_id):
@@ -55,14 +36,9 @@ def ensure_dir(path):
 
 
 def get_presentation(presentation_id):
-    cmd = [
-        GWS, "slides", "presentations", "get",
-        "--params", json.dumps({"presentationId": presentation_id}),
-    ]
-    res = run(cmd)
-    data = parse_gws_response(res)
-    if not isinstance(data, dict):
-        raise RuntimeError("presentation get 응답 파싱 실패")
+    data = gwscli(["slides", "read_presentation", "--presentationId", presentation_id], read=True)
+    if not isinstance(data, dict) or not data:
+        raise RuntimeError("read_presentation 응답 파싱 실패")
     return data
 
 
@@ -147,15 +123,8 @@ def create_thumbnails(presentation_id, presentation, thumb_dir):
         page_id = slide.get("objectId")
         if not page_id:
             continue
-        params = {
-            "presentationId": presentation_id,
-            "pageObjectId": page_id,
-        }
-        res = run([
-            GWS, "slides", "presentations", "pages", "getThumbnail",
-            "--params", json.dumps(params),
-        ])
-        payload = parse_gws_response(res)
+        payload = gwscli(["slides", "read_slide_page_thumbnail",
+                          "--presentationId", presentation_id, "--pageId", page_id])
         if not isinstance(payload, dict):
             raise RuntimeError(f"thumbnail 응답 파싱 실패: slide {idx}")
         url = payload.get("contentUrl")
@@ -174,19 +143,19 @@ def main():
     parser.add_argument("--purpose", default="")
     args = parser.parse_args()
 
-    if not GWS:
-        raise SystemExit("gws 바이너리를 찾을 수 없습니다.")
-
     root = review_root(args.presentation_id)
     reports_dir = os.path.join(root, "reports")
     thumbs_dir = os.path.join(root, "thumbnails")
     ensure_dir(root)
     ensure_dir(reports_dir)
 
-    presentation = get_presentation(args.presentation_id)
-    save_json(os.path.join(root, "presentation.json"), presentation)
-    verify_ok = run_verify(args.presentation_id, os.path.join(root, "verify.txt"))
-    thumbs = create_thumbnails(args.presentation_id, presentation, thumbs_dir)
+    try:
+        presentation = get_presentation(args.presentation_id)
+        save_json(os.path.join(root, "presentation.json"), presentation)
+        verify_ok = run_verify(args.presentation_id, os.path.join(root, "verify.txt"))
+        thumbs = create_thumbnails(args.presentation_id, presentation, thumbs_dir)
+    except RuntimeError as e:
+        raise SystemExit(f"오류: {e}")
 
     manifest = {
         "presentation_id": args.presentation_id,

@@ -18,7 +18,6 @@ import shutil
 import subprocess
 import sys
 
-GWS = shutil.which("gws") or ""
 SPEC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "template_spec.json")
 EMU = 12700
 
@@ -44,23 +43,54 @@ def load_spec():
         return json.load(f)
 
 
-def get_presentation(pres_id):
-    if not GWS:
-        raise RuntimeError("gws 바이너리를 찾을 수 없습니다. 'which gws' 또는 PATH를 확인하세요.")
-    cmd = [GWS, "slides", "presentations", "get",
-           "--params", json.dumps({"presentationId": pres_id})]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+# ── Google Workspace 호출 — 구글 공식 CLI(gwscli) 하나로만 부른다 ─────────
+# (2027-02-01부터 AI 에이전트는 공식 CLI·MCP로만 Workspace에 접근. 리뷰 스킬의 다른 스크립트도 이 함수를 쓴다)
+
+GWSCLI_SETUP_HINT = (
+    "구글 정책 변경(2027-02-01부터 AI는 공식 CLI로만 접근)으로 gwscli 1회 설정이 필요합니다 — "
+    "spigen-slides SKILL.md의 'Step 0. 첫 실행 — gwscli 설정'을 따르세요.")
+_GWSCLI_SETUP_SIGNS = ("auth login", "has not been used", "mcp.googleapis.com")
+
+
+def gwscli_exe():
+    """gwscli 실행 파일 경로. PATH → 설치 스크립트 기본 위치(맥·리눅스 / 윈도우) 순으로 찾는다."""
+    found = shutil.which("gwscli")
+    if found:
+        return found
+    cands = [os.path.join(os.path.expanduser("~"), ".local", "bin", "gwscli")]
+    if os.environ.get("USERPROFILE"):
+        cands.append(os.path.join(os.environ["USERPROFILE"], "bin", "gwscli.exe"))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    raise RuntimeError("gwscli를 찾을 수 없습니다. " + GWSCLI_SETUP_HINT)
+
+
+def gwscli(args, read=False):
+    """gwscli 호출 → 응답 JSON(dict). read=True면 읽기 명령의 `.content`를 꺼내 준다.
+    stdin은 막고 인자는 리스트로 넘긴다. 실패하면 RuntimeError(로그인·API 꺼짐이면 첫 실행 안내 포함)."""
+    r = subprocess.run([gwscli_exe(), *args], stdin=subprocess.DEVNULL,
+                       capture_output=True, encoding="utf-8", errors="replace")
+    what = "gwscli " + " ".join(args[:2])
     if r.returncode != 0:
-        raise RuntimeError(f"gws 오류:\n{r.stderr.strip()}")
-    # keyring 경고 등 JSON 앞 불필요한 출력 제거
-    stdout = r.stdout
-    idx = stdout.find("{")
-    if idx > 0:
-        stdout = stdout[idx:]
+        msg = (r.stderr or r.stdout or "").strip()
+        try:
+            msg = json.loads(msg)["content"][0]["text"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            pass
+        if any(s in msg for s in _GWSCLI_SETUP_SIGNS):
+            raise RuntimeError(f"{what}: {msg[:500]}\n{GWSCLI_SETUP_HINT}")
+        raise RuntimeError(f"{what} 실패: {msg[:500]}")
+    out = (r.stdout or "").strip()
     try:
-        return json.loads(stdout)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"gws 출력 파싱 실패: {e}\n출력(앞 300자): {r.stdout[:300]}")
+        data = json.loads(out) if out else {}
+    except ValueError:
+        raise RuntimeError(f"{what} 응답을 읽을 수 없음: {out[:200]}")
+    return (data.get("content") or {}) if read else data
+
+
+def get_presentation(pres_id):
+    return gwscli(["slides", "read_presentation", "--presentationId", pres_id], read=True)
 
 
 def parse_el(el):

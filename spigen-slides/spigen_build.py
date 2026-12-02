@@ -5,8 +5,9 @@ spigen_build.py — Spigen Slides v5.4
 중간 콘텐츠 슬라이드: createSlide로 직접 생성
 헤더/색/간격 토큰: spigen_tokens 참조
 """
-import os, subprocess, json, uuid
+import os, subprocess, json, uuid, shutil, struct, tempfile, time, zipfile
 from datetime import datetime
+from xml.sax.saxutils import quoteattr
 import spigen_tokens as _T
 
 
@@ -69,17 +70,113 @@ def clear_pid(name, theme=None):
         pass
 
 # ─────────────────────────────────────────────────────────────────
-# 로컬 파일(촬영한 스크린샷·영상) 넣기 — 덱 폴더에 올려 장표에 삽입
+# Google Workspace 호출 — 구글 공식 CLI(gwscli) 하나로만 부른다
+# (2027-02-01부터 AI 에이전트는 공식 CLI·MCP로만 Workspace에 접근)
 # ─────────────────────────────────────────────────────────────────
 
-def _gws_json(args):
-    """gws 호출 → stdout의 첫 JSON 객체. 실패하면 RuntimeError."""
-    r = subprocess.run(["gws", *args], capture_output=True, text=True)
-    out = r.stdout or ""
-    i = out.find("{")
-    if r.returncode != 0 or i < 0:
-        raise RuntimeError(f"gws {' '.join(args[:3])} 실패: {(r.stderr or out).strip()[:300]}")
-    return json.JSONDecoder().raw_decode(out[i:])[0]
+_GWSCLI_SETUP_HINT = (
+    "구글 정책 변경(2027-02-01부터 AI는 공식 CLI로만 접근)으로 gwscli 1회 설정이 필요합니다 — "
+    "spigen-slides SKILL.md의 'Step 0. 첫 실행 — gwscli 설정'을 따르세요.")
+# 이 글자가 오류에 있으면 설치·로그인·API 켜기로 풀리는 문제다
+_GWSCLI_SETUP_SIGNS = ("auth login", "has not been used", "mcp.googleapis.com")
+
+
+class GwscliSetupError(RuntimeError):
+    """gwscli가 없거나 로그인·API 설정이 안 된 상태 — 첫 실행 설정으로 해결한다."""
+
+
+def _gwscli_exe():
+    """gwscli 실행 파일 경로. PATH → 설치 스크립트 기본 위치(맥·리눅스 / 윈도우) 순으로 찾는다."""
+    found = shutil.which("gwscli")
+    if found:
+        return found
+    cands = [os.path.join(os.path.expanduser("~"), ".local", "bin", "gwscli")]
+    if os.environ.get("USERPROFILE"):
+        cands.append(os.path.join(os.environ["USERPROFILE"], "bin", "gwscli.exe"))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    raise GwscliSetupError("gwscli를 찾을 수 없습니다. " + _GWSCLI_SETUP_HINT)
+
+
+def _gwscli(args, read=False):
+    """gwscli 호출 → 응답 JSON(dict). read=True면 읽기 명령의 `.content`를 꺼내 준다.
+
+    stdin은 막고(확인 질문에 멈추지 않게) 인자는 리스트로 넘긴다(셸을 거치지 않음).
+    실패 시 stderr JSON의 content[0].text(없으면 원문)로 RuntimeError,
+    로그인·API 꺼짐이면 첫 실행 안내를 담은 GwscliSetupError.
+    """
+    r = subprocess.run([_gwscli_exe(), *args], stdin=subprocess.DEVNULL,
+                       capture_output=True, encoding="utf-8", errors="replace")
+    what = "gwscli " + " ".join(args[:2])
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "").strip()
+        try:
+            msg = json.loads(msg)["content"][0]["text"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            pass
+        if any(s in msg for s in _GWSCLI_SETUP_SIGNS):
+            raise GwscliSetupError(f"{what}: {msg[:500]}\n{_GWSCLI_SETUP_HINT}")
+        raise RuntimeError(f"{what} 실패: {msg[:500]}")
+    out = (r.stdout or "").strip()
+    try:
+        data = json.loads(out) if out else {}
+    except ValueError:
+        raise RuntimeError(f"{what} 응답을 읽을 수 없음: {out[:200]}")
+    return (data.get("content") or {}) if read else data
+
+
+# batchUpdate 한 번에 보낼 묶음 크기 — 요청 개수와 인자 길이 둘 다로 자른다.
+# gwscli는 요청을 명령줄 인자로만 받는데, 윈도우 명령줄은 32,767자까지라 여유를 둔다.
+_CHUNK_MAX_REQS = 50
+_CHUNK_MAX_CHARS = 24000
+
+
+def _arg_len(s):
+    """명령줄에 실릴 때의 길이 — 윈도우가 따옴표를 이스케이프해 늘어나는 만큼까지 센다."""
+    return len(subprocess.list2cmdline([s]))
+
+
+def _chunk_reqs(reqs, encode):
+    """reqs를 개수(50)·직렬화 길이(24,000자) 기준으로 나눈 묶음 리스트."""
+    chunks, cur, cur_len = [], [], 2
+    for r in reqs:
+        n = _arg_len(encode(r)) + 2
+        if cur and (len(cur) >= _CHUNK_MAX_REQS or cur_len + n > _CHUNK_MAX_CHARS):
+            chunks.append(cur)
+            cur, cur_len = [], 2
+        cur.append(r)
+        cur_len += n
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+# ─────────────────────────────────────────────────────────────────
+# 로컬 파일(촬영한 스크린샷·영상) 넣기 — 덱 옆 촬영 파일 폴더에 올려 장표에 삽입
+# ─────────────────────────────────────────────────────────────────
+
+# 로컬 파일 업로드 MIME (gwscli create_file은 contentMimeType이 필수)
+_MIME_BY_EXT = {
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+}
+_PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+_FOLDER_MIME = "application/vnd.google-apps.folder"
+# image(path=) 자리표시 — flush 때 변환 덱의 contentUrl로 바꿔 보낸다
+_LOCAL_IMG_PREFIX = "spigen-local-image:"
+_IMG_URL_MAX_AGE = 300   # 초. contentUrl은 8~13분 뒤 만료 관측 → 5분 넘으면 다시 읽는다
+
+
+def _image_kind(path):
+    """'png' | 'jpeg' | None (파일 앞부분 서명으로 판단)."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+    if head == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if head[:2] == b"\xff\xd8":
+        return "jpeg"
+    return None
 
 
 def _image_size(path):
@@ -109,8 +206,115 @@ def _image_size(path):
 
 
 def _upload_cache_path(pid):
-    import tempfile
     return os.path.join(tempfile.gettempdir(), f"spigen_uploads_{pid}.json")
+
+
+def _image_cache_key(path):
+    st = os.stat(path)
+    return f"img|{path}|{st.st_size}|{int(st.st_mtime)}"
+
+
+# ── 로컬 이미지 → PPTX (표준 라이브러리 zipfile만 사용) ─────────────
+# 구글이 PPTX를 Slides로 변환하며 이미지를 자기 저장소에 올려 주므로, 링크 공개 없이
+# 그 이미지의 contentUrl로 createImage 할 수 있다. 이미지 1장 = 슬라이드 1장,
+# 그림 설명(descr) = 순번 키(파일 이름은 겹칠 수 있어 키로 쓰지 않는다).
+_PX_SW, _PX_SH = 12192000, 6858000   # 16:9 (EMU)
+_PX_NS = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+          'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"')
+_PX_HDR = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+_PX_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PX_CT = "application/vnd.openxmlformats-officedocument."
+_PX_EMPTY_TREE = (
+    '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+    '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+    '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>')
+_PX_THEME = _PX_HDR + (
+    '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements>'
+    '<a:clrScheme name="T"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+    '<a:dk2><a:srgbClr val="1F1F1F"/></a:dk2><a:lt2><a:srgbClr val="EEEEEE"/></a:lt2>'
+    + "".join(f'<a:accent{i}><a:srgbClr val="4472C4"/></a:accent{i}>' for i in range(1, 7)) +
+    '<a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme>'
+    '<a:fontScheme name="T"><a:majorFont><a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>'
+    '<a:minorFont><a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme>'
+    '<a:fmtScheme name="T"><a:fillStyleLst>' + '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>' * 3 +
+    '</a:fillStyleLst><a:lnStyleLst>' + '<a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>' * 3 +
+    '</a:lnStyleLst><a:effectStyleLst>' + '<a:effectStyle><a:effectLst/></a:effectStyle>' * 3 +
+    '</a:effectStyleLst><a:bgFillStyleLst>' + '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>' * 3 +
+    '</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>')
+_PX_MASTER = _PX_HDR + (
+    f'<p:sldMaster {_PX_NS}><p:cSld><p:spTree>{_PX_EMPTY_TREE}</p:spTree></p:cSld>'
+    '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" '
+    'accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+    '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>')
+_PX_LAYOUT = _PX_HDR + (
+    f'<p:sldLayout {_PX_NS} type="blank" preserve="1"><p:cSld name="Blank"><p:spTree>{_PX_EMPTY_TREE}</p:spTree></p:cSld>'
+    '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>')
+
+
+def _px_rels(items):
+    body = "".join(f'<Relationship Id="{i}" Type="{_PX_REL}/{t}" Target="{tg}"/>' for i, t, tg in items)
+    return _PX_HDR + ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                      f'{body}</Relationships>')
+
+
+def _px_slide(key, w, h):
+    s = min(_PX_SW / w, _PX_SH / h)
+    cx, cy = int(w * s), int(h * s)
+    x, y = (_PX_SW - cx) // 2, (_PX_SH - cy) // 2
+    return _PX_HDR + (
+        f'<p:sld {_PX_NS}><p:cSld><p:spTree>{_PX_EMPTY_TREE}'
+        f'<p:pic><p:nvPicPr><p:cNvPr id="2" name={quoteattr(key)} descr={quoteattr(key)}/>'
+        '<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
+        '<p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+        f'<p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+        '</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>')
+
+
+def _build_image_pptx(out, items):
+    """items: [(순번 키, 로컬 PNG·JPEG 경로)] → out 경로에 PPTX 저장."""
+    n = len(items)
+    ct = ['<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+          '<Default Extension="xml" ContentType="application/xml"/>',
+          '<Default Extension="png" ContentType="image/png"/>',
+          '<Default Extension="jpeg" ContentType="image/jpeg"/>',
+          f'<Override PartName="/ppt/presentation.xml" ContentType="{_PX_CT}presentationml.presentation.main+xml"/>',
+          f'<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="{_PX_CT}presentationml.slideMaster+xml"/>',
+          f'<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="{_PX_CT}presentationml.slideLayout+xml"/>',
+          f'<Override PartName="/ppt/theme/theme1.xml" ContentType="{_PX_CT}theme+xml"/>']
+    ct += [f'<Override PartName="/ppt/slides/slide{i}.xml" ContentType="{_PX_CT}presentationml.slide+xml"/>'
+           for i in range(1, n + 1)]
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", _PX_HDR + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   + "".join(ct) + "</Types>")
+        z.writestr("_rels/.rels", _px_rels([("rId1", "officeDocument", "ppt/presentation.xml")]))
+        sld_ids = "".join(f'<p:sldId id="{256 + i}" r:id="rId{i + 2}"/>' for i in range(n))
+        z.writestr("ppt/presentation.xml", _PX_HDR + (
+            f'<p:presentation {_PX_NS}><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
+            f'<p:sldIdLst>{sld_ids}</p:sldIdLst><p:sldSz cx="{_PX_SW}" cy="{_PX_SH}"/>'
+            '<p:notesSz cx="6858000" cy="9144000"/></p:presentation>'))
+        z.writestr("ppt/_rels/presentation.xml.rels", _px_rels(
+            [("rId1", "slideMaster", "slideMasters/slideMaster1.xml")]
+            + [(f"rId{i + 2}", "slide", f"slides/slide{i + 1}.xml") for i in range(n)]
+            + [(f"rId{n + 2}", "theme", "theme/theme1.xml")]))
+        z.writestr("ppt/slideMasters/slideMaster1.xml", _PX_MASTER)
+        z.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", _px_rels(
+            [("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"), ("rId2", "theme", "../theme/theme1.xml")]))
+        z.writestr("ppt/slideLayouts/slideLayout1.xml", _PX_LAYOUT)
+        z.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                   _px_rels([("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]))
+        z.writestr("ppt/theme/theme1.xml", _PX_THEME)
+        for i, (key, p) in enumerate(items, 1):
+            size = _image_size(p)
+            ext = _image_kind(p)
+            if not size or not ext:
+                raise ValueError(f"PNG·JPEG 크기를 읽을 수 없음: {p}")
+            z.write(p, f"ppt/media/image{i}.{ext}", compress_type=zipfile.ZIP_STORED)
+            z.writestr(f"ppt/slides/slide{i}.xml", _px_slide(key, *size))
+            z.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", _px_rels(
+                [("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"),
+                 ("rId2", "image", f"../media/image{i}.{ext}")]))
 
 
 # ── 라이트 표지 템플릿 (KPI 기준) ────────────────────────────────
@@ -316,6 +520,7 @@ class SpigenBuilder:
             theme = "light"
         self.c = COLORS[theme]
         self.reqs = []
+        self._local_imgs = {}   # image(path=) 자리표시 → 로컬 이미지 경로
         self._n = 0
         self._last_eyebrow = None   # 직전 콘텐츠 슬라이드의 eyebrow (None = 아직 없음)
         self.content_top = HDR_CONTENT_TOP   # 현재 장의 내용 시작 y (헤더 함수가 장마다 갱신)
@@ -358,14 +563,7 @@ class SpigenBuilder:
 
     def _copy_template(self, tmpl_id, title):
         """템플릿 복사 → 새 PRESENTATION_ID 반환."""
-        r = subprocess.run(
-            ["gws", "drive", "files", "copy",
-             "--params", json.dumps({"fileId": tmpl_id}),
-             "--json", json.dumps({"name": title})],
-            capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"템플릿 복사 실패: {r.stderr or r.stdout}")
-        return json.loads(r.stdout)["id"]
+        return _gwscli(["drive", "copy_file", "--fileId", tmpl_id, "--title", title])["id"]
 
     def _autodiscover_cover(self, presentation_id):
         """V6.1.1: cover slide 자동 분석 — size + X 좌표 기반 매핑.
@@ -379,17 +577,7 @@ class SpigenBuilder:
         cover 외 슬라이드 OID 리스트도 반환.
         Returns: (cover_oids: tuple of 3, other_slide_oids: list)
         """
-        r = subprocess.run(
-            ["gws", "slides", "presentations", "get",
-             "--params", json.dumps({"presentationId": presentation_id})],
-            capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"파일 조회 실패: {r.stderr or r.stdout}")
-        raw = r.stdout
-        ji = raw.find("{")
-        if ji < 0:
-            raise RuntimeError(f"응답 파싱 실패: {raw[:200]}")
-        data = json.loads(raw[ji:])
+        data = _gwscli(["slides", "read_presentation", "--presentationId", presentation_id], read=True)
         slides = data.get("slides", [])
         if not slides:
             raise RuntimeError("템플릿에 슬라이드가 없음 — 최소 cover 1장 필요")
@@ -451,17 +639,7 @@ class SpigenBuilder:
           - eyebrow: title 아닌 텍스트박스 중 Y 가장 작음
           - tables : TABLE 타입 element를 Y 정렬, 첫 번째 = top_tbl, 두 번째 = detail_tbl
         """
-        r = subprocess.run(
-            ["gws", "slides", "presentations", "get",
-             "--params", json.dumps({"presentationId": presentation_id})],
-            capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"KPI 파일 조회 실패: {r.stderr or r.stdout}")
-        raw = r.stdout
-        ji = raw.find("{")
-        if ji < 0:
-            raise RuntimeError(f"KPI 응답 파싱 실패: {raw[:200]}")
-        data = json.loads(raw[ji:])
+        data = _gwscli(["slides", "read_presentation", "--presentationId", presentation_id], read=True)
         slides = data.get("slides", [])
         if len(slides) < 3:
             raise RuntimeError(
@@ -1896,49 +2074,147 @@ class SpigenBuilder:
         self._style(oid, 7.5, bold=True, color=tone_fg, align="CENTER")
         return w
 
+    # ── 로컬 파일 업로드 (덱 옆 "<덱 제목> — 촬영 파일" 폴더) ─────────
+    # 업로드 기록은 임시 폴더의 spigen_uploads_<덱 id>.json — 같은 파일(경로·크기·수정 시각)은
+    # 재빌드 때 다시 올리지 않는다. 링크 공개·권한 변경은 하지 않는다(올린 파일은 비공개 그대로).
+
+    def _load_upload_cache(self):
+        try:
+            with open(_upload_cache_path(self.pid), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_upload_cache(self, cache):
+        with open(_upload_cache_path(self.pid), "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+
+    def _deck_meta(self, cache):
+        """덱 제목·부모 폴더 id (한 번 읽어 업로드 기록에 둔다)."""
+        meta = cache.get("__meta__")
+        if not meta:
+            m = _gwscli(["drive", "get_file_metadata", "--fileId", self.pid, "--excludeContentSnippets"])
+            meta = cache["__meta__"] = {"title": m.get("title") or "덱", "parent": m.get("parentId") or ""}
+        return meta
+
+    def _media_folder(self, cache):
+        """덱 옆 "<덱 제목> — 촬영 파일" 폴더 id (없으면 만든다)."""
+        folder = cache.get("__folder__")
+        if not folder:
+            meta = self._deck_meta(cache)
+            args = ["drive", "create_file", "--title", f"{meta['title']} — 촬영 파일",
+                    "--contentMimeType", _FOLDER_MIME]
+            if meta["parent"]:
+                args += ["--parentId", meta["parent"]]
+            folder = cache["__folder__"] = _gwscli(args)["id"]
+            self._save_upload_cache(cache)
+        return folder
+
     def _upload_local(self, path):
-        """로컬 파일을 덱 옆 "<덱 제목> — 촬영 파일" 폴더에 올리고 파일 id 반환.
-        같은 파일(경로·크기·수정 시각)은 재빌드 때 다시 올리지 않는다."""
+        """로컬 파일(영상 등)을 촬영 파일 폴더에 원본 형식 그대로 올리고 파일 id 반환."""
         path = os.path.abspath(os.path.expanduser(path))
         if not os.path.exists(path):
             raise FileNotFoundError(f"넣을 파일이 없습니다: {path}")
         st = os.stat(path)
         key = f"{path}|{st.st_size}|{int(st.st_mtime)}"
-        cache_file = _upload_cache_path(self.pid)
-        cache = {}
-        if os.path.exists(cache_file):
-            try:
-                with open(cache_file) as f:
-                    cache = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                cache = {}
+        cache = self._load_upload_cache()
         if key in cache:
             return cache[key]
-        folder = cache.get("__folder__")
-        if not folder:
-            # 덱 옆에 "<덱 제목> — 촬영 파일" 폴더를 만들어 찍은 파일을 한곳에 모은다
-            meta = _gws_json(["drive", "files", "get", "--params",
-                json.dumps({"fileId": self.pid, "fields": "name,parents"})])
-            fbody = {"name": f"{meta.get('name', '덱')} — 촬영 파일",
-                     "mimeType": "application/vnd.google-apps.folder"}
-            if meta.get("parents"):
-                fbody["parents"] = meta["parents"]
-            folder = _gws_json(["drive", "files", "create", "--json", json.dumps(fbody),
-                                "--params", json.dumps({"fields": "id"})])["id"]
-            cache["__folder__"] = folder
-        body = {"name": os.path.basename(path), "parents": [folder]}
-        fid = _gws_json(["drive", "files", "create", "--json", json.dumps(body),
-                         "--upload", path, "--params", json.dumps({"fields": "id"})])["id"]
+        mime = _MIME_BY_EXT.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
+        fid = _gwscli(["drive", "create_file", "--title", os.path.basename(path), "--filePath", path,
+                       "--contentMimeType", mime, "--disableConversionToGoogleType",
+                       "--parentId", self._media_folder(cache)])["id"]
         cache[key] = fid
-        with open(cache_file, "w") as f:
-            json.dump(cache, f)
+        self._save_upload_cache(cache)
         return fid
+
+    # ── 로컬 이미지: PPTX 변환 경로 (링크 공개 없음) ──────────────────
+    # image(path=)는 자리표시 URL로 createImage를 쌓아 두고, flush 때
+    #   ① 아직 안 올린 이미지를 순번 키로 PPTX 1개에 담아 촬영 파일 폴더에 변환 업로드
+    #      ("<덱 제목> — 이미지 원본", 비공개로 남김 — 지우기는 사람 확인이 필요해 자동으로 하지 않는다)
+    #   ② 변환 덱을 읽어 키별 contentUrl을 받고(하나라도 없으면 중단)
+    #   ③ 읽은 직후 자리표시를 contentUrl로 바꿔 보낸다(URL은 8~13분 뒤 만료).
+
+    def _local_image_ref(self, path):
+        """로컬 이미지 → createImage에 넣을 자리표시 URL."""
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"넣을 이미지가 없습니다: {path}")
+        if not _image_kind(path):
+            raise ValueError(f"image(path=): PNG·JPEG만 넣을 수 있습니다 — {path}")
+        for ph, p in self._local_imgs.items():
+            if p == path:
+                return ph
+        ph = f"{_LOCAL_IMG_PREFIX}{len(self._local_imgs) + 1}"
+        self._local_imgs[ph] = path
+        return ph
+
+    def _upload_image_deck(self, paths, cache):
+        """paths를 PPTX 1개로 묶어 변환 업로드 → 업로드 기록에 경로별 (변환 덱 id, 순번 키) 저장."""
+        items = [(f"spigen-img-{i}", p) for i, p in enumerate(paths, 1)]
+        folder = self._media_folder(cache)
+        title = f"{self._deck_meta(cache)['title']} — 이미지 원본"
+        with tempfile.TemporaryDirectory(prefix="spigen_img_") as tmp:
+            pptx = os.path.join(tmp, "images.pptx")
+            _build_image_pptx(pptx, items)
+            # --disableConversionToGoogleType을 주지 않는다 → Slides로 변환돼 이미지가 구글 저장소에 올라간다
+            deck = _gwscli(["drive", "create_file", "--title", title, "--filePath", pptx,
+                            "--contentMimeType", _PPTX_MIME, "--parentId", folder])["id"]
+        for key, p in items:
+            cache[_image_cache_key(p)] = {"deck": deck, "key": key}
+        self._save_upload_cache(cache)
+        print(f"[이미지] {len(items)}장을 변환 덱에 올림 (비공개): https://docs.google.com/presentation/d/{deck}/edit")
+
+    def _read_image_urls(self, paths, cache):
+        """업로드 기록의 변환 덱을 읽어 ({경로: contentUrl}, [못 받은 경로]) 반환."""
+        urls, missing, read = {}, [], {}
+        for p in paths:
+            ent = cache[_image_cache_key(p)]
+            if ent["deck"] not in read:
+                try:
+                    data = _gwscli(["slides", "read_presentation", "--presentationId", ent["deck"],
+                                    "--fields", "slides.pageElements(description,image.contentUrl)"], read=True)
+                except GwscliSetupError:
+                    raise
+                except RuntimeError as e:
+                    print(f"[이미지] 변환 덱을 읽지 못함 ({ent['deck']}): {str(e)[:200]}")
+                    data = {}
+                read[ent["deck"]] = {
+                    el.get("description"): (el.get("image") or {}).get("contentUrl")
+                    for s in data.get("slides", []) for el in s.get("pageElements", [])}
+            url = read[ent["deck"]].get(ent["key"])
+            if url:
+                urls[p] = url
+            else:
+                missing.append(p)
+        return urls, missing
+
+    def _image_urls(self, paths):
+        """로컬 이미지 경로 → 지금 쓸 수 있는 contentUrl. 하나라도 못 받으면 RuntimeError."""
+        cache = self._load_upload_cache()
+        new = [p for p in paths if _image_cache_key(p) not in cache]
+        if new:
+            self._upload_image_deck(new, cache)
+        urls, missing = self._read_image_urls(paths, cache)
+        stale = [p for p in missing if p not in new]
+        if stale:
+            # 예전 빌드의 변환 덱이 지워졌거나 열 수 없음 → 그 이미지만 새로 올려 한 번 더 받는다
+            for p in stale:
+                cache.pop(_image_cache_key(p), None)
+            self._upload_image_deck(stale, cache)
+            more, still = self._read_image_urls(stale, cache)
+            urls.update(more)
+            missing = [p for p in missing if p not in stale] + still
+        if missing:
+            raise RuntimeError("변환 덱에 이미지 주소(contentUrl)가 없습니다 — "
+                               + ", ".join(os.path.basename(p) for p in missing))
+        return urls
 
     def image(self, url=None, x=48, y=None, w=None, h=None, path=None):
         """이미지 삽입. url(공개 주소) 또는 path(로컬 PNG·JPEG, 촬영한 스크린샷) 중 하나.
 
-        path: 덱 옆 촬영 파일 폴더에 올린 뒤, flush 순간에만 몇 초 링크 공개 → 삽입 → 바로 공개 해제.
-              (Slides는 비공개 Drive 이미지를 가져오지 못한다)
+        path: flush 때 이미지들을 PPTX 1개로 묶어 촬영 파일 폴더에 변환 업로드하고,
+              변환 덱의 이미지 주소(contentUrl)로 넣는다 — 링크 공개 없음.
         w만 주고 h를 비우면 원본 비율로 h를 계산한다(path일 때).
         """
         sid = getattr(self, "_current_slide", None)
@@ -1957,9 +2233,7 @@ class SpigenBuilder:
                     h = round(w * size[1] / size[0], 1)
                 else:
                     w = round(h * size[0] / size[1], 1)
-            fid = self._upload_local(path)
-            self._publish_on_flush = getattr(self, "_publish_on_flush", set()) | {fid}
-            url = f"https://lh3.googleusercontent.com/d/{fid}"
+            url = self._local_image_ref(path)
         if not url or w is None or h is None:
             raise ValueError("image(): url 또는 path, 그리고 w·h가 필요합니다.")
         self.reqs.append({
@@ -1996,9 +2270,7 @@ class SpigenBuilder:
             self._bg(oid)
             self._current_slide = oid
             if path:
-                fid = self._upload_local(path)
-                self._publish_on_flush = getattr(self, "_publish_on_flush", set()) | {fid}
-                url = f"https://lh3.googleusercontent.com/d/{fid}"
+                url = self._local_image_ref(path)
             self.reqs.append({
                 "createImage": {
                     "objectId": _uid(),
@@ -2098,42 +2370,56 @@ class SpigenBuilder:
 
     def flush(self):
         self._validate()
-        ok = True
-        public = []   # (파일 id, 권한 id) — 이번 flush 동안만 링크 공개
-        try:
-            for fid in sorted(getattr(self, "_publish_on_flush", set())):
-                try:
-                    perm = _gws_json(["drive", "permissions", "create",
-                        "--params", json.dumps({"fileId": fid, "fields": "id"}),
-                        "--json", json.dumps({"type": "anyone", "role": "reader"})])
-                    public.append((fid, perm["id"]))
-                except RuntimeError as e:
-                    print(f"[오류] 이미지 링크 공개 실패(회사 Drive 정책일 수 있음) — 이 이미지는 들어가지 않습니다: {e}")
-                    ok = False
-            ok = self._send_reqs() and ok
-        finally:
-            for fid, perm_id in public:
-                r = subprocess.run(["gws", "drive", "permissions", "delete", "--params",
-                                    json.dumps({"fileId": fid, "permissionId": perm_id})],
-                                   capture_output=True, text=True)
-                if r.returncode != 0:
-                    print(f"[경고] 링크 공개 해제 실패 — Drive에서 직접 해제하세요: https://drive.google.com/file/d/{fid}")
-            self._publish_on_flush = set()
-        return ok
+        return self._send_reqs()
 
     def _send_reqs(self):
+        """쌓인 요청을 묶음(개수·길이 기준)으로 보낸다.
+        로컬 이미지가 있으면 먼저 변환 덱에서 주소를 받아, 읽은 직후 자리표시를 채워 보낸다."""
+        reqs, self.reqs = self.reqs, []
+
+        def is_local(r):
+            return str((r.get("createImage") or {}).get("url", "")).startswith(_LOCAL_IMG_PREFIX)
+
+        paths = sorted({self._local_imgs[r["createImage"]["url"]] for r in reqs if is_local(r)})
+        urls, read_at = {}, None
+        if paths:
+            try:
+                urls, read_at = self._image_urls(paths), time.monotonic()
+            except GwscliSetupError:
+                raise
+            except (RuntimeError, OSError, ValueError) as e:
+                print(f"[오류] 로컬 이미지 주소를 받지 못해 이번 flush는 아무것도 보내지 않았습니다(덱은 그대로): {e}")
+                return False
+
+        def fill(r):
+            if not is_local(r):
+                return r
+            ci = r["createImage"]
+            return {"createImage": {**ci, "url": urls[self._local_imgs[ci["url"]]]}}
+
+        def encode(x):
+            return json.dumps(x, ensure_ascii=False)
+
         ok = True
-        for i in range(0, len(self.reqs), 50):
-            chunk = self.reqs[i:i + 50]
-            r = subprocess.run(
-                ["gws", "slides", "presentations", "batchUpdate",
-                 "--params", json.dumps({"presentationId": self.pid}),
-                 "--json",   json.dumps({"requests": chunk})],
-                capture_output=True, text=True,
-            )
-            if r.returncode != 0:
-                out = "\n".join(x for x in [r.stdout, r.stderr] if x).strip()[:400]
-                print(f"[오류] 청크 {i // 50 + 1}: {out}")
-                ok = False
-        self.reqs = []
+        chunks = _chunk_reqs(reqs, lambda r: encode(fill(r)))
+        for n, chunk in enumerate(chunks, 1):
+            has_img = any(is_local(r) for r in chunk)
+            for attempt in (1, 2):
+                try:
+                    if has_img and (read_at is None or time.monotonic() - read_at > _IMG_URL_MAX_AGE):
+                        urls, read_at = self._image_urls(paths), time.monotonic()
+                    _gwscli(["slides", "update_presentation", "--presentationId", self.pid,
+                             "--requests", encode([fill(r) for r in chunk])])
+                    break
+                except GwscliSetupError:
+                    raise
+                except RuntimeError as e:
+                    if has_img and attempt == 1:
+                        # 이미지 주소 만료 등 — 묶음은 통째로 거부되므로 주소를 다시 읽어 한 번 더 보낸다
+                        print(f"[재시도] 묶음 {n}/{len(chunks)}: 이미지 주소를 다시 읽어 한 번 더 보냅니다 — {str(e)[:200]}")
+                        read_at = None
+                        continue
+                    print(f"[오류] 묶음 {n}/{len(chunks)}: {str(e)[:400]}")
+                    ok = False
+                    break
         return ok
