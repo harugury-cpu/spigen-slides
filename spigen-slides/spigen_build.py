@@ -68,6 +68,51 @@ def clear_pid(name, theme=None):
     except (json.JSONDecodeError, OSError):
         pass
 
+# ─────────────────────────────────────────────────────────────────
+# 로컬 파일(촬영한 스크린샷·영상) 넣기 — 덱 폴더에 올려 장표에 삽입
+# ─────────────────────────────────────────────────────────────────
+
+def _gws_json(args):
+    """gws 호출 → stdout의 첫 JSON 객체. 실패하면 RuntimeError."""
+    r = subprocess.run(["gws", *args], capture_output=True, text=True)
+    out = r.stdout or ""
+    i = out.find("{")
+    if r.returncode != 0 or i < 0:
+        raise RuntimeError(f"gws {' '.join(args[:3])} 실패: {(r.stderr or out).strip()[:300]}")
+    return json.JSONDecoder().raw_decode(out[i:])[0]
+
+
+def _image_size(path):
+    """PNG·JPEG 픽셀 크기 (w, h). 모르면 None."""
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(26)
+        if head[:8] == b"\x89PNG\r\n\x1a\n":
+            return struct.unpack(">II", head[16:24])
+        if head[:2] == b"\xff\xd8":
+            f.seek(2)
+            while True:
+                b = f.read(1)
+                while b and b != b"\xff":
+                    b = f.read(1)
+                while b == b"\xff":
+                    b = f.read(1)
+                if not b:
+                    return None
+                if b[0] in (0xC0, 0xC1, 0xC2):
+                    f.read(3)
+                    h, w = struct.unpack(">HH", f.read(4))
+                    return (w, h)
+                ln = struct.unpack(">H", f.read(2))[0]
+                f.seek(ln - 2, 1)
+    return None
+
+
+def _upload_cache_path(pid):
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), f"spigen_uploads_{pid}.json")
+
+
 # ── 라이트 표지 템플릿 (KPI 기준) ────────────────────────────────
 LIGHT_TEMPLATE_ID  = "1BBG9PR6ZBsEABbJLhbUUfRMkgGYQtNMOWAmLQgPhr70"
 LIGHT_COVER_TITLE_OID = "g3db629c31e0_0_75"   # V6.0.2: light template cover OID 갱신
@@ -1851,14 +1896,72 @@ class SpigenBuilder:
         self._style(oid, 7.5, bold=True, color=tone_fg, align="CENTER")
         return w
 
-    def image(self, url, x, y, w, h):
-        """이미지 삽입 — 공개 접근 가능한 URL 필수 (Drive 공유 링크는 직접 불가).
+    def _upload_local(self, path):
+        """로컬 파일을 덱 옆 "<덱 제목> — 촬영 파일" 폴더에 올리고 파일 id 반환.
+        같은 파일(경로·크기·수정 시각)은 재빌드 때 다시 올리지 않는다."""
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"넣을 파일이 없습니다: {path}")
+        st = os.stat(path)
+        key = f"{path}|{st.st_size}|{int(st.st_mtime)}"
+        cache_file = _upload_cache_path(self.pid)
+        cache = {}
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file) as f:
+                    cache = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                cache = {}
+        if key in cache:
+            return cache[key]
+        folder = cache.get("__folder__")
+        if not folder:
+            # 덱 옆에 "<덱 제목> — 촬영 파일" 폴더를 만들어 찍은 파일을 한곳에 모은다
+            meta = _gws_json(["drive", "files", "get", "--params",
+                json.dumps({"fileId": self.pid, "fields": "name,parents"})])
+            fbody = {"name": f"{meta.get('name', '덱')} — 촬영 파일",
+                     "mimeType": "application/vnd.google-apps.folder"}
+            if meta.get("parents"):
+                fbody["parents"] = meta["parents"]
+            folder = _gws_json(["drive", "files", "create", "--json", json.dumps(fbody),
+                                "--params", json.dumps({"fields": "id"})])["id"]
+            cache["__folder__"] = folder
+        body = {"name": os.path.basename(path), "parents": [folder]}
+        fid = _gws_json(["drive", "files", "create", "--json", json.dumps(body),
+                         "--upload", path, "--params", json.dumps({"fields": "id"})])["id"]
+        cache[key] = fid
+        with open(cache_file, "w") as f:
+            json.dump(cache, f)
+        return fid
 
-        스크린샷·제품 컷·도식 PNG 등 실물 증빙에 사용.
+    def image(self, url=None, x=48, y=None, w=None, h=None, path=None):
+        """이미지 삽입. url(공개 주소) 또는 path(로컬 PNG·JPEG, 촬영한 스크린샷) 중 하나.
+
+        path: 덱 옆 촬영 파일 폴더에 올린 뒤, flush 순간에만 몇 초 링크 공개 → 삽입 → 바로 공개 해제.
+              (Slides는 비공개 Drive 이미지를 가져오지 못한다)
+        w만 주고 h를 비우면 원본 비율로 h를 계산한다(path일 때).
         """
         sid = getattr(self, "_current_slide", None)
         if sid is None:
             raise RuntimeError("image(): start_slide()를 먼저 호출하세요.")
+        if y is None:
+            y = self.content_top
+        if path:
+            if w is None or h is None:
+                size = _image_size(path)
+                if not size:
+                    raise ValueError("image(): 크기를 알 수 없는 파일 — w, h를 모두 주세요.")
+                if w is None and h is None:
+                    w = 624
+                if h is None:
+                    h = round(w * size[1] / size[0], 1)
+                else:
+                    w = round(h * size[0] / size[1], 1)
+            fid = self._upload_local(path)
+            self._publish_on_flush = getattr(self, "_publish_on_flush", set()) | {fid}
+            url = f"https://lh3.googleusercontent.com/d/{fid}"
+        if not url or w is None or h is None:
+            raise ValueError("image(): url 또는 path, 그리고 w·h가 필요합니다.")
         self.reqs.append({
             "createImage": {
                 "objectId": _uid(),
@@ -1871,7 +1974,7 @@ class SpigenBuilder:
             }
         })
 
-    def full_image(self, url, heading="", eyebrow="", caption="", topic_start=None):
+    def full_image(self, url=None, heading="", eyebrow="", caption="", topic_start=None, path=None):
         """이미지 중심 슬라이드 — 헤더(선택) + 콘텐츠 영역 가득 이미지.
 
         heading 없으면 풀블리드(720×405), 있으면 콘텐츠 영역(y=100~373)에 배치.
@@ -1881,7 +1984,7 @@ class SpigenBuilder:
         if heading or eyebrow:
             self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start)
             img_h = 273 - (14 if caption else 0)
-            self.image(url, 48, 100, 624, img_h)
+            self.image(url, 48, 100, 624, img_h, path=path)
             if caption:
                 co = _uid()
                 self._shape(self._current_slide, co, 48, 100 + img_h + 2, 624, 12)
@@ -1892,6 +1995,10 @@ class SpigenBuilder:
             self._slide(oid, idx)
             self._bg(oid)
             self._current_slide = oid
+            if path:
+                fid = self._upload_local(path)
+                self._publish_on_flush = getattr(self, "_publish_on_flush", set()) | {fid}
+                url = f"https://lh3.googleusercontent.com/d/{fid}"
             self.reqs.append({
                 "createImage": {
                     "objectId": _uid(),
@@ -1904,6 +2011,46 @@ class SpigenBuilder:
                 }
             })
         return self._current_slide
+
+    def video(self, path=None, x=48, y=None, w=None, h=None, drive_id=None, autoplay=False):
+        """영상 삽입 — path(로컬 mp4·webm, 촬영한 영상)를 덱 옆 촬영 파일 폴더에 올리거나 drive_id를 바로 쓴다.
+
+        링크 공개가 필요 없다(Drive 파일 id로 넣으면 장표를 볼 수 있는 사람은 재생 가능).
+        썸네일 API·PDF에서는 빨간 X로 보이는 것이 정상 — 재생은 Slides 화면에서 된다.
+        w·h: 촬영 결과(result.json)의 width·height 비율로 맞춘다. 하나만 주면 16:9로 계산.
+        autoplay=True: 발표 모드에서 장표가 열리면 소리 없이 자동 재생.
+        """
+        sid = getattr(self, "_current_slide", None)
+        if sid is None:
+            raise RuntimeError("video(): start_slide()를 먼저 호출하세요.")
+        if y is None:
+            y = self.content_top
+        if w is None and h is None:
+            w = 624
+        if h is None:
+            h = round(w * 9 / 16, 1)
+        if w is None:
+            w = round(h * 16 / 9, 1)
+        fid = drive_id or self._upload_local(path)
+        vid = _uid()
+        self.reqs.append({
+            "createVideo": {
+                "objectId": vid,
+                "source": "DRIVE",
+                "id": fid,
+                "elementProperties": {
+                    "pageObjectId": sid,
+                    "size": _size(w, h),
+                    "transform": _transform(x, y),
+                },
+            }
+        })
+        if autoplay:
+            self.reqs.append({"updateVideoProperties": {
+                "objectId": vid,
+                "videoProperties": {"autoPlay": True, "mute": True},
+                "fields": "autoPlay,mute"}})
+        return vid
 
     # ── API 플러시 ────────────────────────────────────────────────
 
@@ -1920,7 +2067,7 @@ class SpigenBuilder:
         warnings = []
         for r in self.reqs:
             create = (r.get("createShape") or r.get("createLine")
-                      or r.get("createImage"))
+                      or r.get("createImage") or r.get("createVideo"))
             if not create:
                 continue
             ep = create.get("elementProperties", {})
@@ -1951,6 +2098,30 @@ class SpigenBuilder:
 
     def flush(self):
         self._validate()
+        ok = True
+        public = []   # (파일 id, 권한 id) — 이번 flush 동안만 링크 공개
+        try:
+            for fid in sorted(getattr(self, "_publish_on_flush", set())):
+                try:
+                    perm = _gws_json(["drive", "permissions", "create",
+                        "--params", json.dumps({"fileId": fid, "fields": "id"}),
+                        "--json", json.dumps({"type": "anyone", "role": "reader"})])
+                    public.append((fid, perm["id"]))
+                except RuntimeError as e:
+                    print(f"[오류] 이미지 링크 공개 실패(회사 Drive 정책일 수 있음) — 이 이미지는 들어가지 않습니다: {e}")
+                    ok = False
+            ok = self._send_reqs() and ok
+        finally:
+            for fid, perm_id in public:
+                r = subprocess.run(["gws", "drive", "permissions", "delete", "--params",
+                                    json.dumps({"fileId": fid, "permissionId": perm_id})],
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    print(f"[경고] 링크 공개 해제 실패 — Drive에서 직접 해제하세요: https://drive.google.com/file/d/{fid}")
+            self._publish_on_flush = set()
+        return ok
+
+    def _send_reqs(self):
         ok = True
         for i in range(0, len(self.reqs), 50):
             chunk = self.reqs[i:i + 50]

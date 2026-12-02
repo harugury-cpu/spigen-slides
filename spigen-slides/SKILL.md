@@ -5,7 +5,7 @@ license: MIT
 metadata:
   category: productivity
   locale: ko-KR
-  phase: v2.1.0
+  phase: v2.2.0
 ---
 
 # spigen-slides (V2.1 — 기획 강화 / 디자인 자유 / 출력만 고정)
@@ -18,6 +18,8 @@ metadata:
 
 고정하는 것은 디자인이 아니라 **출력**이다: ① 표지 ② 브랜드(폰트·컬러) ③ 글 ④ 내용 충실도(주장) ⑤ 깨짐 없는 출력. 그 안에서 화면 설계는 전적으로 자유다.
 
+V2.2는 **실물 촬영**을 더했다 — 직접 봐야 믿기는 장면은 AI가 실제 화면을 찍어(스크린샷·짧은 영상) 장표에 넣는다(Step 2 촬영 제안 → Step 2.5).
+
 V2.1의 업데이트 범위는 **기획**이다. 더 많은 장식 규칙을 추가하는 것이 아니라, 빌드 전에 "이 덱이 무엇을 설득하는지", "각 장표가 왜 필요한지", "이 내용을 어떤 물리적 화면으로 보여줘야 하는지"를 더 엄격히 결정한다.
 
 ---
@@ -26,9 +28,10 @@ V2.1의 업데이트 범위는 **기획**이다. 더 많은 장식 규칙을 추
 
 ```
 Step 1. 내용 수집
-Step 2. 덱 기획 게이트 작성
+Step 2. 덱 기획 게이트 작성 (+ 촬영 제안: 직접 봐야 믿기는 장면이 있을 때) → 사용자 승인
+Step 2.5 실물 촬영 → AI가 찍힌 화면을 직접 보고 확인   (촬영 제안이 승인된 경우만)
 Step 3. 슬라이드별 브리프 작성 → 사용자 승인   ← 내용 충실도의 원천
-Step 4. 빌드 (저수준 그리기 API로 자유 배치)
+Step 4. 빌드 (저수준 그리기 API로 자유 배치, 찍은 파일은 path로 삽입)
 Step 5. 썸네일 채점 (깨짐만 점검, 최대 1회 수정) → 링크 전달
 ```
 
@@ -64,6 +67,76 @@ Step 5. 썸네일 채점 (깨짐만 점검, 최대 1회 수정) → 링크 전�
 - 분위기: ...
 - 밀도 전략: ...
 ```
+
+### 촬영 제안 (★ V2.2 — 직접 봐야 믿기는 장면)
+
+덱의 주장 중 "실제로 돌아간다 / 이렇게 반응한다 / 화면이 이렇게 생겼다"처럼 **보는 사람이 실제 화면을 봐야 믿는 것**이 있으면, 덱 기획과 함께 촬영을 먼저 제안한다. 목표는 장표를 보는 사람이 **원인(누가 무엇을 했나)과 결과(무엇이 바뀌었나)를 눈으로 따라가는 것**이다. 결과 화면 한 장만으로는 "어떻게 돌아가는지"가 전해지지 않는다.
+
+- **형태**: 움직임·순서·반응 자체가 근거면 **영상**(5~20초), 한 화면의 상태가 근거면 **정지 화면**. 결과물이 Slides라 영상은 장표 안에서 재생된다.
+- **원인 만들기**: 작동은 무언가가 일어나야 찍힌다. 이미 있는 화면으로 원인을 보여줄 수 없으면 **테스트 데이터(아이템·요청·입력)를 만들자고 제안**한다 — 무엇을 어디에 만들고, 결과가 나오려면 어떤 조건이어야 하는지(코드를 읽어 찾는다), 찍은 뒤 어떻게 지우는지까지. 조건을 정할 재료(어떤 SKU·어떤 계정 등)를 모르면 무엇이 필요한지 적어 묻는다.
+- **시나리오도 승인 대상**: 어디를 열고, 무엇을 누르고·입력하고, 어디를 찍는지 순서대로 쓴다. 촬영은 승인된 순서만 실행한다.
+
+```
+촬영 제안 — [N] (장표 제목) (영상 약 15초 / 정지 화면 N장)
+보여줄 것: (원인) → (결과)
+원인 만들기: 필요 없음 / 테스트 데이터 필요 — 무엇을·어디에·결과가 나오는 조건
+시나리오: ① … → ② … → [찍기] … → ④ 테스트 데이터 지우기
+가릴 것: (이름이 찍힌 배너·알림·채팅창 등)
+흔적·발송: 촬영 중 다른 사람에게 보이는 것 / 실제로 나가는 알림·메일·채팅(그 단계는 찍지 않거나 따로 승인)
+로그인: 필요 없음 / (서비스명)
+```
+
+---
+
+## Step 2.5 실물 촬영 (★ V2.2 — 촬영 제안이 승인됐을 때)
+
+도구: `spigen_capture.js` — 사용자 PC의 Chrome(없으면 Edge)을 **설치 없이** 조종해 찍는다(Node 18+, macOS·Windows, ffmpeg 불필요). 결과 파일과 `result.json`은 `--out` 폴더(작업 폴더의 `capture/`)에 생긴다.
+
+```bash
+SK=~/.agents/skills/spigen-slides/spigen_capture.js
+node $SK check                                   # 브라우저·Node·로그인 상태
+node $SK run scenario.json --out capture/        # 창이 보이는 채로 촬영 (로그인 없는 화면은 --headless 가능)
+node $SK login https://…  /  node $SK login-done  /  node $SK forget-login
+```
+
+1. **시나리오를 JSON으로 옮긴다** — 승인된 순서 그대로(아래 형식). 화면을 바꾸는 클릭 뒤에는 바뀐 화면에 나타나야 할 글자·요소를 `waitFor`로 적는다 — 그래야 엉뚱한 곳이 눌렸을 때 찍기 전에 멈춘다.
+2. **로그인이 필요하면 (처음 한 번)** 두 줄로 알리고 고르게 한다: "찍기 전용 Chrome 창에 (서비스) 로그인을 저장합니다(`~/.spigen-slides/capture-profile`, 이 PC에만, 평소 Chrome과 같은 방식으로 암호화). 계속 유지할까요, 이번 촬영만 쓰고 지울까요? 언제든 '촬영 로그인 지워줘'로 지울 수 있어요." → `login <url>`로 창을 열고 **사용자가 직접 로그인**, "됐어"를 들으면 `login-done`. AI는 비밀번호·인증 코드를 입력하지 않는다. "이번만"이면 촬영 후 `forget-login`. (평소 Chrome은 원격 조종이 막혀 있어 별도 창이 필요하다.)
+3. **실행** — 창이 보이는 채로 찍는다. 사용자는 AI가 시나리오대로 누르는 것을 지켜볼 수 있고, 창을 닫으면 멈춘다.
+4. **찍힌 결과를 직접 본다** (result.json의 파일을 열고, 영상은 프레임 몇 장): 원인→결과가 담겼는가 / 에러·빈 화면은 없는가 / 가려야 할 정보가 보이지 않는가 / **이 화면이 장표의 주장을 실제로 뒷받침하는가**. 화면이 주장을 다 증명하지 못하면(예: 로그의 시간이 '27일 전'으로만 보여 "몇 초 만에"를 증명 못 함, 자동화 기록이 사람 사진으로 찍힘) 주장을 보이는 만큼으로 줄이거나 설명을 붙여 브리프에 반영한다.
+5. **종료 코드 2 = 안전 정지** — 엔진이 승인 안 된 동작이나 확인 못 한 클릭을 막은 것이다. `result.json`의 `reason`과 `_stopped_at.png`를 사용자에게 보여 주고, 필요하면 시나리오를 고쳐 다시 승인받는다.
+6. 테스트 데이터를 만들었으면 시나리오의 지우기 단계까지 마치고 남은 것을 보고한다.
+
+시나리오 형식:
+
+```json
+{
+  "name": "order-lookup",
+  "login": false,
+  "viewport": [1440, 900],
+  "hide": ["#top-banner", {"fixedOf": "[aria-label='채팅']"}],
+  "steps": [
+    {"go": "https://…"},
+    {"record": "start", "clip": {"x": 0, "y": 0, "w": 1440, "h": 600}},
+    {"type": "#q", "value": "1042"},
+    {"click": {"text": "조회"}},
+    {"record": "stop", "name": "order_action"},
+    {"shot": "order_result", "clip": {"target": "#result", "pad": 12}}
+  ]
+}
+```
+
+| 단계 | 하는 일 |
+|------|------|
+| `go` | 주소로 이동 (`wait` ms 추가 대기) |
+| `click` | CSS 선택자 또는 `{"text": "…"}` — 요소를 직접 집어 누른다(마우스를 올렸을 때 "…" 같은 다른 버튼이 먼저 걸리면 요소를 직접 누른다). 화면이 그림으로 그려져 집을 요소가 없으면 `{"x","y","expect"}` — 마우스를 올려 앱이 보여 주는 글자(툴팁 등)가 `expect`와 맞을 때만 누른다. 좌표는 먼저 `shot`으로 화면을 보고 정한다 |
+| `type` / `key` | 입력칸 선택자 + `value` / `Enter` 등 |
+| `waitFor` / `wait` | 요소·`{"text"}`가 나타날 때까지 / ms |
+| `shot` | PNG(2배 해상도). `clip`: 선택자 · `{"text"}` · `{"x","y","w","h"}` · `{"union":[…], "pad", "x", "w"}` |
+| `record` | `start`(`clip` 가능) / `stop`(`name`, `hold` ms) → mp4 (브라우저가 mp4를 못 만들면 webm) |
+| `mark` / `unmark` / `hide` | 오렌지 박스 표시(녹화 중 클릭·입력은 자동) / 지우기 / 숨길 것 추가 |
+
+- 메뉴를 열거나 데이터를 바꾸는 요소(이름에 삭제·보관·옵션·저장·전송·등록 등이 붙은 것)는 그 단계에 `"allow": true`가 있어야 누른다 — 촬영 제안에서 그 동작을 승인받은 경우에만 붙인다.
+- 앱스크립트 웹앱처럼 화면이 다른 주소의 액자(iframe) 안에 있으면 그 안의 요소는 집을 수 없다 — 좌표+`expect`로 누르거나 정지 화면 위주로 찍는다.
 
 ---
 
@@ -239,9 +312,13 @@ def build():
     b._vline(sid, 360, 120, 130, weight=0.5, color=b.c["border"]) # 세로 분할선
     # 사각형 (정말 묶음·강조가 필요할 때만 — 기본은 선·여백으로)
     b._rect(sid, 48, 120, 300, 120, b.c["surface"], b.c["border"], 0.4)
-    # 이미지 (공개 URL 필수)
+    # 이미지 — 촬영한 로컬 파일(path) 또는 공개 URL. path는 덱 옆 "<덱 제목> — 촬영 파일" 폴더에 올리고,
+    # flush 순간에만 몇 초 링크 공개 → 삽입 → 바로 해제한다(Slides가 비공개 Drive 이미지를 못 가져와서). h 생략 시 원본 비율.
+    b.image(path="capture/order_result.png", x=48, y=110, w=300)
     b.image(url="https://...", x=48, y=110, w=300, h=200)
-    b.full_image(url="https://...", heading="제목", eyebrow="DESIGN", caption="캡션")
+    b.full_image(path="capture/board.png", heading="제목", eyebrow="DESIGN", caption="캡션")
+    # 영상 — 촬영한 mp4(path). w·h는 result.json의 width·height 비율로 맞춘다. 링크 공개 없이 Drive 파일 id로 들어간다.
+    b.video(path="capture/order_action.mp4", x=48, y=110, w=400, h=131)   # autoplay=True: 발표 때 소리 없이 자동 재생
 
     ok = b.flush()
     if ok:
@@ -262,6 +339,8 @@ if __name__ == "__main__":
 
 빌드 후 각 슬라이드 PNG를 받아 **직접 보고** 점검한다. "더 예쁘게"는 묻지 않는다 — 깨짐(요소 겹침, 캔버스/영역 넘침, 텍스트 잘림)만 본다. 발견 시 그 항목만 1회 수정하고 종료. 무한 수정 루프 금지.
 
+영상은 썸네일에 **빨간 X 상자**로 그려진다 — 정상이다(재생은 Slides 화면에서 된다). X 상자의 위치·크기만 깨짐 기준으로 본다.
+
 ```bash
 # 슬라이드 objectId 조회
 gws slides presentations get --params '{"presentationId":"<PID>","fields":"slides.objectId"}'
@@ -277,7 +356,8 @@ gws slides presentations pages getThumbnail --params '{"presentationId":"<PID>",
 
 | 파일 | 용도 |
 |------|------|
-| `spigen_build.py` | 빌더 — cover / start_slide / 그리기 프리미티브(text·stat·divider·_hline·_vline·_rect·image·full_image) / flush |
+| `spigen_build.py` | 빌더 — cover / start_slide / 그리기 프리미티브(text·stat·divider·_hline·_vline·_rect·image·full_image·video) / flush |
+| `spigen_capture.js` | 실물 촬영 — Chrome·Edge를 설치 없이 조종해 시나리오대로 스크린샷·영상(Step 2.5) |
 | `spigen_tokens.py` | 색·폰트·캔버스 토큰 |
 | `spigen_pid_guard.py` | in-place PID 안정성 확인 (expect-stable / assert-stable) |
 
