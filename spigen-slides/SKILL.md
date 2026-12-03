@@ -290,7 +290,7 @@ node $SK login https://…  /  node $SK login-done  /  node $SK forget-login
 - light: 배경 `#FFFFFF`, 텍스트 `#1C1C1E`
 - 의미색: green `#34A853`(완료/정상) / yellow `#F5B041`(대기/보정) / red `#FF7A7A`(위험) — 의미가 있을 때만, 장식용 금지
 - 오렌지는 브랜드 포인트이자 1순위 강조색이다. 모든 것을 오렌지로 칠하지 않는다 — 강조는 절제할수록 강하다.
-- 콘텐츠 장 헤더(빌더가 그림): 장식 도형(막대·박스) 없이 타이포·색 위계로만 구분한다. 아이브로우(`8pt regular dim`)는 오른쪽 위 오른쪽 정렬. 주제 첫 장은 왼쪽 제목(`25pt bold`, `y=28`) + 아이브로우, 바로 아래 결론 첫 줄은 `11.5~12pt regular dim`으로 한 톤 눌러 제목과 대비를 준다. 주제가 이어지는 장은 제목 없이 아이브로우만, 내용은 `b.content_top`(46)부터.
+- 콘텐츠 장 헤더(빌더가 그림): 장식 도형(막대·박스)과 헤더-본문 가로선 없이 타이포·색·여백으로만 구분한다. 아이브로우(`8pt regular dim`)는 오른쪽 위 오른쪽 정렬. 주제 첫 장은 왼쪽 제목(`25pt bold`, `y=28~62`) + 아이브로우, 바로 아래 결론 첫 줄은 `y=62`에 붙여 `11.5~12pt regular dim`으로 한 톤 눌러 제목과 한 덩어리로 묶는다. 주제가 이어지는 장은 제목 없이 아이브로우만, 내용은 `b.content_top`(46)부터.
 
 ---
 
@@ -391,8 +391,8 @@ def build(replace=(), insert=(), dry_run=False):   # replace·insert: '수정 �
     b.cover(title="(제목 1줄)\n(제목 2줄)")
 
     # [2~] 콘텐츠 슬라이드 — 헤더 후 자유 배치
-    # 주제 첫 장 = 제목(25pt bold, y=28) + 우상단 회색 아이브로우(8pt dim). 장식 막대 없음.
-    # 제목 아래 결론 첫 줄은 11.5~12pt regular dim(y=70 부근)으로 한 톤 눌러 제목 대비를 살린다.
+    # 주제 첫 장 = 제목(25pt bold, y=28~62) + 우상단 회색 아이브로우(8pt dim). 장식 막대·헤더 구분선 없음.
+    # 제목 아래 결론 첫 줄은 제목 바로 아래(y=62)에 11.5~12pt regular dim으로 붙여 한 덩어리로 묶는다.
     # 같은 주제가 이어지는 장은 같은 eyebrow를 주면 제목 없이 아이브로우만 남고
     # (heading을 넘겨도 안 그림), 내용은 b.content_top(첫 장 100 / 이어지는 장 46)에서 시작.
     # 주제 경계를 직접 정하려면 topic_start=True/False (자동 판단보다 우선, checklist·full_image 등도 같은 인자).
@@ -401,8 +401,8 @@ def build(replace=(), insert=(), dry_run=False):   # replace·insert: '수정 �
     sid = b._current_slide   # _hline/_vline/_rect 의 첫 인자로 사용
 
     # ── 그리기 프리미티브 (이걸로 무엇이든 자유롭게 구성) ──
-    # 결론 첫 줄 — 제목보다 한 톤 눌러 위계 대비
-    b.text(x=40, y=70, w=640, h=22, content="이 장의 결론 한 문장",
+    # 결론 첫 줄 — 제목(y=28~62) 바로 아래에 붙여 한 덩어리로, 색은 한 톤 눌러 위계 대비 (아래 가로선 없음)
+    b.text(x=40, y=62, w=640, h=24, content="이 장의 결론 한 문장",
            size=11.5, bold=False, color=b.c["dim"], align="START")
     # 텍스트 — 크기/굵기/색/정렬 자유. **굵게** 마크업 인식.
     b.text(x=48, y=120, w=624, h=40, content="자유 위치 텍스트 **강조**",
