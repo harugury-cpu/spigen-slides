@@ -365,22 +365,22 @@ KPI_TASKS_TBL       = "guide_kpi_key_tasks_light_kpi_task_tbl"
 
 
 # ── 콘텐츠 슬라이드 헤더 좌표 (pt) ────────────────────────────────
-# 2026-11-28 사용자가 손으로 고친 사본 7장 실측 기준.
-#   제목 글상자: x=40, w=640 (오른쪽 끝 680). eyebrow 줄이 있으면 y=46 h=26, 없으면 y=20 h=38.
-#   eyebrow: 제목과 같은 오른쪽 끝(680)에 오른쪽 정렬, y=32 h=10.
-#   주제 막대: 제목 글자 왼쪽 끝(글상자 x + 안쪽 여백)에서 시작하는 고정 크기 accent 사각형.
-#             제목 길이·크기와 무관하게 항상 같은 크기·위치.
+# 2026-12-03 A안 확정 — 장식 막대 없이 타이포·색 위계만으로 제목 강조.
+#   제목 글상자: x=40, y=28 h=34, 25pt bold. eyebrow가 있으면 우측 겹침 방지 위해 w=520, 없으면 w=640.
+#   eyebrow: 오른쪽 끝(680)에 오른쪽 정렬, y=32 h=10, 8pt regular dim(회색).
 HDR_TITLE_X, HDR_TITLE_W = 40, 640
+HDR_TITLE_W_WITH_EYEBROW = 520
 HDR_TEXT_INSET = 7.2            # Google Slides 글상자 기본 좌우 안쪽 여백
-HDR_TITLE_ROW = (46, 26)        # (y, h) — eyebrow 줄(막대 포함)이 있을 때
-HDR_TITLE_ONLY = (20, 38)       # (y, h) — eyebrow 줄이 없을 때
+HDR_TITLE_ROW = (28, 34)        # (y, h) — eyebrow가 있을 때
+HDR_TITLE_ONLY = (28, 34)       # (y, h) — eyebrow가 없을 때
+HDR_TITLE_SIZE = 25
 HDR_EYEBROW_W = 320
 HDR_EYEBROW = (HDR_TITLE_X + HDR_TITLE_W - HDR_EYEBROW_W, 32, HDR_EYEBROW_W, 10)
-HDR_TOPIC_BAR = (HDR_TITLE_X + HDR_TEXT_INSET, 37.1, 18.6, 2.8)
 # 내용 시작 y (b.content_top) — 제목이 있는 장은 콘텐츠 영역 시작(100),
-# 제목이 없는 장(주제가 이어지는 장)은 제목 자리(46)부터. 아래 끝은 어느 쪽이든 373.
+# 제목이 없는 장(주제가 이어지는 장)은 eyebrow(y=32~42) 바로 아래(46)부터. 아래 끝은 어느 쪽이든 373.
 HDR_CONTENT_TOP = 100
-HDR_CONTENT_TOP_NO_TITLE = HDR_TITLE_ROW[0]
+HDR_CONTENT_TOP_NO_TITLE = 46
+_EYEBROW_FALLBACK_MAX_Y = 46    # 표시 없는 옛 덱(V2.5 전)에서 위치로 아이브로우를 찾는 y 상한
 
 
 def _uid():
@@ -474,7 +474,7 @@ def _page_eyebrow(page):
         if not text or "\n" in text or "\x0b" in text or not size or size > _EYEBROW_MAX_PT:
             continue
         x, y, w, h = _el_box(el)
-        if y + h / 2 < HDR_TITLE_ROW[0]:
+        if y + h / 2 < _EYEBROW_FALLBACK_MAX_Y:
             cands.append((y, -x, text))
     if cands:
         return min(cands)[2], "위치"
@@ -1049,9 +1049,9 @@ class SpigenBuilder:
             return
         P["new"][oid] = eyebrow_key
         if continuing:
-            head = "이어지는 장 — 제목·막대 없음"
+            head = "이어지는 장 — 제목 없음"
         elif draw_title and first:
-            head = "주제 첫 장 — 막대+제목"
+            head = "주제 첫 장 — 제목+아이브로우"
         elif draw_title:
             head = "제목만(아이브로우 없음)"
         else:
@@ -1552,10 +1552,10 @@ class SpigenBuilder:
         V5.9: 헤더 생성을 _make_slide_with_header로 통일 — 좌표 일관성 자동 보장.
 
         Args:
-            heading: 22pt 슬라이드 타이틀
+            heading: 25pt 슬라이드 타이틀
             items: [(label, done), ...]
-            eyebrow: 오른쪽 위 8pt accent 메타 (선택)
-            topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
+            eyebrow: 오른쪽 위 8pt dim 메타 (선택)
+            topic_start: 주제 첫 장 여부 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
         oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
                                            topic_start=topic_start, key=key)
@@ -1597,11 +1597,11 @@ class SpigenBuilder:
         V6.2: x=48 (자유 빌딩 블록 마진과 정렬, 헤더와 좌측 통일).
 
         Args:
-            heading: 22pt 슬라이드 타이틀
+            heading: 25pt 슬라이드 타이틀
             items: [label, ...] 또는 [(label, done), ...]
                 done은 호환 위해 받지만 무시 (모두 활성 라벨)
-            eyebrow: 오른쪽 위 8pt accent 메타 (선택)
-            topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
+            eyebrow: 오른쪽 위 8pt dim 메타 (선택)
+            topic_start: 주제 첫 장 여부 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
         oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
                                            topic_start=topic_start, key=key)
@@ -1702,23 +1702,20 @@ class SpigenBuilder:
         모든 콘텐츠 슬라이드 메서드 (start_slide / checklist / conclusion 등)는
         이 함수를 호출해서 헤더 좌표·폰트·여백 일관성 자동 보장.
 
-        좌표: 모듈 상단 HDR_* 상수 (2026-11-28 사용자 수정본 실측)
-        - eyebrow: x=360 y=32 w=320 h=10, 8pt bold accent, 오른쪽 정렬(END)
-                   → 오른쪽 끝이 제목 글상자 오른쪽 끝(680)과 맞음
-        - 주제 막대: x=47.2 y=37.1 w=18.6 h=2.8 accent 사각형(테두리 없음)
-                   → 제목 글자 왼쪽 끝 위. 주제 첫 장의 제목 위에만 (제목이 없으면 막대도 없음).
-        - title (eyebrow 줄 있음): x=40 y=46 w=640 h=26, 22pt bold, valign=MIDDLE
-        - title (eyebrow 줄 없음): x=40 y=20 w=640 h=38, 22pt bold, valign=MIDDLE
+        좌표: 모듈 상단 HDR_* 상수 (2026-12-03 A안 — 장식 막대 없이 타이포·색 위계로 강조)
+        - eyebrow: x=360 y=32 w=320 h=10, 8pt regular dim(회색), 오른쪽 정렬(END)
+                   → 오른쪽 끝이 캔버스 우측 기준(680)과 맞음
+        - title (eyebrow 있음): x=40 y=28 w=520 h=34, 25pt bold, valign=MIDDLE
+        - title (eyebrow 없음): x=40 y=28 w=640 h=34, 25pt bold, valign=MIDDLE
 
         장의 종류 (topic_start):
-            주제 첫 장   — eyebrow + 막대 + 제목. 내용은 content_top=100부터.
-            이어지는 장  — eyebrow만. heading을 받아도 제목·막대를 그리지 않음.
-                           내용은 제목 자리 content_top=46부터.
-            eyebrow 없는 장 — 기존대로 제목만(y=20), 막대 없음.
+            주제 첫 장   — eyebrow + 제목. 내용은 content_top=100부터.
+            이어지는 장  — eyebrow만. heading을 받아도 제목을 그리지 않음.
+                           내용은 content_top=46부터.
+            eyebrow 없는 장 — 제목만(y=28).
             None(기본) — eyebrow가 직전 콘텐츠 장과 다르면 첫 장, 같으면 이어지는 장.
                          eyebrow가 비면 eyebrow 없는 장.
-            True/False — 자동 판단보다 우선. True=첫 장(eyebrow가 없어도 제목을 y=46으로 내려
-                         막대 자리를 만듦), False=이어지는 장.
+            True/False — 자동 판단보다 우선. True=첫 장, False=이어지는 장.
 
         self.content_top: 이 장의 내용 시작 y — 제목이 그려진 장 100, 제목이 없는 장 46.
 
@@ -1737,22 +1734,20 @@ class SpigenBuilder:
         else:
             first, continuing = bool(topic_start), not topic_start
         draw_title = bool(heading) and not continuing
-        draw_bar = draw_title and first
         if self._patch is not None:
             self._patch_note_header(oid, eyebrow_key, first, continuing, draw_title, topic_start)
         if eyebrow:
             eb = EYEBROW_OID_PREFIX + uuid.uuid4().hex[:12]   # 표시: 부분 교체 때 덱에서 이 장의 주제를 읽는다
             self._shape(oid, eb, *HDR_EYEBROW)
             self._text(eb, eyebrow)
-            self._style(eb, 8, bold=True, color=self.c["accent"], align="END")
-        if draw_bar:
-            self._rect(oid, *HDR_TOPIC_BAR, self.c["accent"], self.c["accent"], weight=0)
+            self._style(eb, 8, bold=False, color=self.c["dim"], align="END")
         if draw_title:
-            ty, th = HDR_TITLE_ROW if (eyebrow or draw_bar) else HDR_TITLE_ONLY
+            ty, th = HDR_TITLE_ROW if eyebrow else HDR_TITLE_ONLY
+            tw = HDR_TITLE_W_WITH_EYEBROW if eyebrow else HDR_TITLE_W
             h = _uid()
-            self._shape(oid, h, HDR_TITLE_X, ty, HDR_TITLE_W, th)
+            self._shape(oid, h, HDR_TITLE_X, ty, tw, th)
             self._text(h, heading)
-            self._style(h, 22, bold=True)
+            self._style(h, HDR_TITLE_SIZE, bold=True)
         self.content_top = HDR_CONTENT_TOP if draw_title else HDR_CONTENT_TOP_NO_TITLE
         self._last_eyebrow = eyebrow_key
         self._current_slide = oid
@@ -1761,10 +1756,10 @@ class SpigenBuilder:
     def start_slide(self, heading="", eyebrow="", topic_start=None, key=None):
         """자유 레이아웃 슬라이드 시작 — _make_slide_with_header 의 public 진입점.
 
-        eyebrow: 오른쪽 위 8pt bold accent 메타 (선택). 같은 주제의 장들은 같은 문자열로.
-        heading: 22pt bold 슬라이드 타이틀 (주제가 이어지는 장에서는 그리지 않음)
+        eyebrow: 오른쪽 위 8pt regular dim 메타 (선택). 같은 주제의 장들은 같은 문자열로.
+        heading: 25pt bold 슬라이드 타이틀 (주제가 이어지는 장에서는 그리지 않음)
         topic_start: 주제 첫 장 여부.
-            None = 직전 콘텐츠 장과 eyebrow가 다르면 첫 장(막대+제목), 같으면 이어지는 장(eyebrow만)
+            None = 직전 콘텐츠 장과 eyebrow가 다르면 첫 장(제목+eyebrow), 같으면 이어지는 장(eyebrow만)
                    (부분 교체 때는 덱에서 읽은 바로 앞 장과 비교)
             True·False = 강제
         key: 장 이름(영문·숫자·_) — 나중에 이 장만 교체할 때 부른다(SpigenBuilder replace·insert).
@@ -2110,7 +2105,7 @@ class SpigenBuilder:
             details:  [{"label": "관리", "body": "...", "sub": "선택사항"}, ...] 최대 4개
             heading:  슬라이드 타이틀 (선택)
             eyebrow:  오른쪽 위 메타 (선택)
-            topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
+            topic_start: 주제 첫 장 여부 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
         self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start, key=key)
         sid = self._current_slide
@@ -2646,7 +2641,7 @@ class SpigenBuilder:
 
         heading 없으면 풀블리드(720×405), 있으면 콘텐츠 영역(y=100~373)에 배치.
         caption: 이미지 아래 작은 출처/설명 (헤더 있는 경우만).
-        topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제 (헤더 있는 경우만).
+        topic_start: 주제 첫 장 여부 — None 자동(직전 장과 eyebrow 비교) / True·False 강제 (헤더 있는 경우만).
         key: 장 이름 — start_slide와 같음.
         """
         if heading or eyebrow:

@@ -61,7 +61,7 @@ b.flush()
 | 의도 | 헬퍼 | 시각 |
 |---|---|---|
 | 표지 | `cover()` | 템플릿 표지 텍스트 교체 (date 자동 yyyy.mm.dd) |
-| 자유 헤더 | `start_slide()` | 주제 첫 장은 오렌지 막대 + 22pt 제목, 이어지는 장(같은 eyebrow 또는 `topic_start=False`)은 아이브로우만. 내용 시작 y는 `b.content_top` |
+| 자유 헤더 | `start_slide()` | 주제 첫 장은 장식 막대 없이 25pt bold 제목 + 우상단 회색(dim) 아이브로우, 이어지는 장(같은 eyebrow 또는 `topic_start=False`)은 아이브로우만. 내용 시작 y는 `b.content_top` |
 | 카드 | `card()` | label(accent 오렌지) + title + body(9pt) |
 | 단계 흐름 | `flow_step()` | 번호 박스 + 단계 설명 |
 | 비교 행 | `compare_pair()` | y만 지정, 가로 자동 배치 |
@@ -87,9 +87,9 @@ V3 리치 블록 데모: `python3 spigen-slides/examples/demo_v3_build.py dark` 
 - **카드 본문 9pt + line spacing 1.5** (코드 토큰 자동 적용)
 - **카드 라벨 accent 오렌지** (default emphasis 컬러)
 - **마진 48 / 12 컬럼 그리드**
-- **폰트 위계**: 22 / 10.5 / 8 (FONT_HIERARCHY 강제)
-- **컬러**: 오렌지 슬라이드당 2회 이내 (eyebrow 제외), dim/fg/accent 토큰만 사용
-- **헤더**: 제목은 왼쪽(x=40), 아이브로우는 오른쪽 위에 오른쪽 정렬, 제목 위 왼쪽에 고정 크기 오렌지 막대(18.6×2.8pt). 제목과 막대는 주제 첫 장에만
+- **폰트 위계**: 25 / 11.5 / 8 (제목 25pt bold, 결론 첫 줄 11.5pt regular dim, 아이브로우 8pt regular dim)
+- **컬러**: 오렌지 슬라이드당 2회 이내, dim/fg/accent 토큰만 사용
+- **헤더**: 장식 막대·박스 없이 타이포·색 위계로만 구분. 제목은 왼쪽(x=40, y=28, 25pt bold), 아이브로우는 오른쪽 위 오른쪽 정렬(8pt regular dim). 제목은 주제 첫 장에만
 - **80/20 소울 원칙**: 80% 토큰·컴포넌트 규칙 준수 + 20% 차별점 1가지
 
 ## 검수
@@ -101,6 +101,11 @@ V3 리치 블록 데모: `python3 spigen-slides/examples/demo_v3_build.py dark` 
 → `spigen-slides-review` 스킬이 페르소나 검수 + 자동 검증 실행.
 
 ## 변경 이력
+
+### v2.6.1 (2026-12-03)
+- **콘텐츠 헤더 장식 막대 제거 (A안)** — 공유 스킬의 모든 덱에 같은 오렌지 막대가 찍혀 템플릿 티가 나는 문제를 해소하기 위해 `HDR_TOPIC_BAR`를 제거
+- **타이포·색 위계로 제목 강조**: 우상단 아이브로우를 `8pt bold accent` → `8pt regular dim`으로 눌러 시선 분산을 줄이고, 제목을 `25pt bold (y=28)`로 상향(아이브로우 있는 장은 우측 겹침 방지 위해 `w=520`). 제목 아래 결론 첫 줄은 `11.5~12pt regular dim` 가이드 추가
+- `content_top`(제목 있음 100 / 이어지는 장 46) 및 V2.5 이전 덱의 위치 기반 아이브로우 탐색(`_EYEBROW_FALLBACK_MAX_Y=46`) 호환 유지
 
 ### v2.6 (2026-12-03)
 - **성과·개선 보고 장의 글 뼈대** (SKILL.md 「고정 3-1」) — 건마다 `기존 프로세스 → 개선 프로세스 → 바뀐 점(전 → 후)` 순서로 쓴다. 도구 사용 방법·기능 설명은 '개선 프로세스' 한 줄에 담는다
