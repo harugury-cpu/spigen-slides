@@ -5,7 +5,7 @@ spigen_build.py — Spigen Slides v5.4
 중간 콘텐츠 슬라이드: createSlide로 직접 생성
 헤더/색/간격 토큰: spigen_tokens 참조
 """
-import os, subprocess, json, uuid, shutil, struct, tempfile, time, zipfile
+import os, re, subprocess, json, uuid, shutil, struct, tempfile, time, zipfile
 from datetime import datetime
 from xml.sax.saxutils import quoteattr
 import spigen_tokens as _T
@@ -165,6 +165,8 @@ _PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.prese
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 # image(path=) 자리표시 — flush 때 변환 덱의 contentUrl로 바꿔 보낸다
 _LOCAL_IMG_PREFIX = "spigen-local-image:"
+# video(path=) 자리표시 — flush 때 촬영 파일 폴더에 올린 Drive 파일 id로 바꿔 보낸다
+_LOCAL_VID_PREFIX = "spigen-local-video:"
 _IMG_URL_MAX_AGE = 300   # 초. contentUrl은 8~13분 뒤 만료 관측 → 5분 넘으면 다시 읽는다
 
 
@@ -385,6 +387,132 @@ def _uid():
     return "ob_" + uuid.uuid4().hex[:12]
 
 
+# ─────────────────────────────────────────────────────────────────
+# V2.5: 지정한 장만 교체·삽입 — 덱 자체가 기록이 된다
+#   장 키 → slide objectId "sk_<키>-<8자리>". PC가 바뀌거나 임시 폴더가 비어도
+#           덱만 있으면 같은 장을 다시 찾는다(사용자가 장을 옮겨도 id는 그대로).
+#   아이브로우 글상자 → objectId "eyebrow_<12자리>". 부분 교체 때 새 장 바로 앞 장의
+#           주제를 덱에서 읽는 표시. 글을 Slides에서 고쳐도 id는 남고, 읽을 때는 지금 글을 쓴다.
+# ─────────────────────────────────────────────────────────────────
+SLIDE_KEY_PREFIX = "sk_"
+EYEBROW_OID_PREFIX = "eyebrow_"
+_SLIDE_KEY_RE = re.compile(r"[A-Za-z0-9_]{1,38}")   # objectId 50자 한도 안에 들어가는 키
+_EYEBROW_MAX_PT = 10    # 표시 없는 장에서 아이브로우로 볼 글 크기 상한 (빌더 아이브로우 8pt, 제목 22pt)
+_DECK_FIELDS = ("slides(objectId,pageElements(objectId,size,transform,"
+                "shape(text(textElements(textRun(content,style(fontSize)))))))")
+
+
+class SlidePatchError(RuntimeError):
+    """부분 교체 멈춤 — 덱이 코드와 어긋나 어느 장을 바꿀지 확실하지 않다. 아무것도 보내지 않았다."""
+
+
+def _check_slide_key(key):
+    if not isinstance(key, str) or not _SLIDE_KEY_RE.fullmatch(key) or key == "cover":
+        raise ValueError(f"장 key {key!r}: 영문·숫자·_ 1~38자로 짓는다('cover'는 표지 몫)")
+
+
+def _slide_oid(key):
+    return f"{SLIDE_KEY_PREFIX}{key}-{uuid.uuid4().hex[:8]}"
+
+
+def _key_of_slide(oid):
+    """slide objectId → 장 키 (빌더가 key=로 그린 장이 아니면 None)."""
+    if oid.startswith(SLIDE_KEY_PREFIX) and "-" in oid:
+        key = oid[len(SLIDE_KEY_PREFIX):oid.rindex("-")]
+        if _SLIDE_KEY_RE.fullmatch(key):
+            return key
+    return None
+
+
+def _to_pt(dim):
+    """API 치수 {magnitude, unit} → pt."""
+    if not dim:
+        return 0.0
+    v = dim.get("magnitude", 0) or 0
+    return v if dim.get("unit") == "PT" else v / 12700
+
+
+def _el_box(el):
+    """페이지 요소의 (x, y, w, h) pt — 크기는 size × scale (Slides가 크기를 scale로 바꿔 저장한다)."""
+    tf = el.get("transform") or {}
+    k = 1 if tf.get("unit") == "PT" else 1 / 12700
+    sz = el.get("size") or {}
+    return ((tf.get("translateX") or 0) * k, (tf.get("translateY") or 0) * k,
+            _to_pt(sz.get("width")) * tf.get("scaleX", 1), _to_pt(sz.get("height")) * tf.get("scaleY", 1))
+
+
+def _el_text(el):
+    """도형의 (글 전체, 첫 글자 묶음의 크기 pt 또는 None)."""
+    runs = ((((el.get("shape") or {}).get("text") or {}).get("textElements")) or [])
+    text, size = "", None
+    for t in runs:
+        tr = t.get("textRun") or {}
+        text += tr.get("content", "")
+        if size is None and tr.get("content", "").strip():
+            size = ((tr.get("style") or {}).get("fontSize") or {}).get("magnitude")
+    return text, size
+
+
+def _page_eyebrow(page):
+    """덱에서 읽은 장의 아이브로우 → (글, 찾은 방법).
+
+    방법 — "표시": 빌더가 남긴 eyebrow_ 글상자 (지금 들어 있는 글을 쓴다)
+           "위치": 표시가 없는 장(V2.5 전 덱, Slides에서 복제한 장) — 제목 줄(y=46) 위에 놓인
+                   10pt 이하 한 줄 글. 예전 빌더(왼쪽 위)·지금 빌더(오른쪽 위) 아이브로우 모두 여기에 든다.
+           "없음": 둘 다 없음 (사람이 손으로 넣은 장 등) — 전체 빌드의 '아이브로우 없는 장'과 같게 친다.
+    """
+    els = page.get("pageElements") or []
+    for el in els:
+        if str(el.get("objectId", "")).startswith(EYEBROW_OID_PREFIX):
+            return _el_text(el)[0].strip(), "표시"
+    cands = []
+    for el in els:
+        if "shape" not in el:
+            continue
+        text, size = _el_text(el)
+        text = text.strip()
+        if not text or "\n" in text or "\x0b" in text or not size or size > _EYEBROW_MAX_PT:
+            continue
+        x, y, w, h = _el_box(el)
+        if y + h / 2 < HDR_TITLE_ROW[0]:
+            cands.append((y, -x, text))
+    if cands:
+        return min(cands)[2], "위치"
+    return "", "없음"
+
+
+def _page_label(page):
+    """사람이 알아볼 장 이름 — 가장 큰 글의 첫 줄(30자)."""
+    best = (0, "")
+    for el in page.get("pageElements") or []:
+        text, size = _el_text(el)
+        line = text.strip().split("\n")[0].strip()
+        if line and (size or 0) > best[0]:
+            best = (size or 0, line[:30])
+    return best[1]
+
+
+def _read_deck(pid):
+    """덱 장 목록 [{index, id, key, eyebrow, eyebrow_src, label}] (부분 교체·확인용, 읽기만 한다)."""
+    data = _gwscli(["slides", "read_presentation", "--presentationId", pid, "--fields", _DECK_FIELDS], read=True)
+    out = []
+    for i, p in enumerate(data.get("slides", [])):
+        eb, src = _page_eyebrow(p) if i else ("", "표지")
+        out.append({"index": i + 1, "id": p["objectId"], "key": _key_of_slide(p["objectId"]),
+                    "eyebrow": eb, "eyebrow_src": src, "label": _page_label(p), "_page": p})
+    return out
+
+
+def deck_slides(pid):
+    """덱의 장 목록을 사람이 읽게 출력하고 돌려준다 — 몇 번째 장·slide id·장 key·아이브로우(찾은 방법)·제목.
+    V2.5 전에 만든 덱을 부분 교체할 때 slide_ids={키: id} 표를 만드는 데 쓴다."""
+    rows = _read_deck(pid)
+    for r in rows:
+        print(f"{r['index']:>3}  {r['id']:<28} key={r['key'] or '-':<14} "
+              f"eyebrow={r['eyebrow'] or '-'}({r['eyebrow_src']})  {r['label']}")
+    return [{k: v for k, v in r.items() if k != "_page"} for r in rows]
+
+
 def _today_cover_date():
     return datetime.now().strftime("%Y.%m.%d")
 
@@ -500,7 +628,8 @@ def _safe_size(h_avail: int, lines: int, start: int = 14) -> int:
 
 class SpigenBuilder:
     def __init__(self, title, theme="dark", template="standard",
-                 presentation_id=None, custom_template_id=None):
+                 presentation_id=None, custom_template_id=None,
+                 replace=None, insert=None, slide_ids=None):
         """V6.1: cover OID 자동 매핑 + 가이드 슬라이드 자동 식별.
 
         다른 사용자 환경에서도 동작 — 템플릿이 변경돼도 OID 하드코딩 의존 X.
@@ -511,20 +640,47 @@ class SpigenBuilder:
             template:            "standard" | "kpi" (KPI는 시트 OID 의존이 커서 자동화 X)
             presentation_id:     in-place 업데이트 모드 (V5.8)
             custom_template_id:  본인 템플릿 사용 (default 템플릿 무시) — 다른 사용자 공유 시 ★
+            replace / insert / slide_ids: 지정한 장만 교체·삽입 (V2.5) — 아래 '부분 교체'
 
         Standard 모드 자동 매핑:
             첫 슬라이드 = cover (보존, 텍스트박스 Y 정렬해 title/team/date 매핑)
             나머지 슬라이드 = 가이드 시트 (모두 자동 deleteObject)
+
+        부분 교체 (replace·insert 중 하나라도 주면 — presentation_id 필수):
+            장 그리기 코드는 전체 빌드 그대로 두고, key가 replace·insert에 든 장만 덱에 보낸다.
+            나머지 장·표지는 요청에 들어가지 않아 objectId·요소(사용자가 넣은 사진·고친 글)가 그대로 남는다.
+            replace:   덱에 있는 장 key들 — 같은 자리에 새 장을 그리고 옛 장 하나만 지운다.
+                       "cover"를 넣으면 표지 글(cover()의 제목·부서·날짜)도 다시 쓴다.
+            insert:    덱에 아직 없는 새 장 key들 — 코드에서 바로 앞에 그리는 장의 바로 뒤에 끼운다.
+            slide_ids: 장 id에 key가 없는 덱(V2.5 전에 만든 덱)에서 장을 찾는 표 {key: slide objectId}
+                       (deck_slides(pid)로 목록을 본다).
+            주제가 이어지는 장인지는 새 장 바로 앞 장의 아이브로우를 덱에서 읽어 정한다
+            (topic_start=True/False를 주면 그쪽이 우선). 덱이 코드와 어긋나면(지운 장·바뀐 순서·
+            같은 key 두 장) SlidePatchError로 무엇이 다른지 알리고 아무것도 보내지 않는다.
         """
         if theme not in COLORS:
             theme = "light"
         self.c = COLORS[theme]
         self.reqs = []
         self._local_imgs = {}   # image(path=) 자리표시 → 로컬 이미지 경로
+        self._local_vids = {}   # video(path=) 자리표시 → 로컬 영상 경로 (flush 때 올린다)
         self._n = 0
+        self._keys = set()      # 이 빌드에서 쓴 장 key (같은 key 두 번 방지)
+        self._patch = None      # 부분 교체 상태 (replace·insert를 줬을 때만)
         self._last_eyebrow = None   # 직전 콘텐츠 슬라이드의 eyebrow (None = 아직 없음)
         self.content_top = HDR_CONTENT_TOP   # 현재 장의 내용 시작 y (헤더 함수가 장마다 갱신)
         self.template = template
+
+        if replace or insert:
+            if template != "standard":
+                raise ValueError("부분 교체(replace·insert)는 standard 덱에서만 쓴다")
+            if not presentation_id:
+                raise SlidePatchError(
+                    "부분 교체(replace·insert)는 이미 있는 덱에서만 — presentation_id가 없습니다. "
+                    "load_pid가 None이면 덱 URL의 /d/<id>/ 부분을 presentation_id로 넘기세요.")
+            self.pid = presentation_id
+            self._start_patch(replace or (), insert or (), slide_ids or {})
+            return
 
         # KPI 모드 — V6.1.1: cover + KPI 시트 element OID 자동 매핑
         if template == "kpi":
@@ -565,7 +721,7 @@ class SpigenBuilder:
         """템플릿 복사 → 새 PRESENTATION_ID 반환."""
         return _gwscli(["drive", "copy_file", "--fileId", tmpl_id, "--title", title])["id"]
 
-    def _autodiscover_cover(self, presentation_id):
+    def _autodiscover_cover(self, presentation_id, data=None):
         """V6.1.1: cover slide 자동 분석 — size + X 좌표 기반 매핑.
 
         cover slide 안 텍스트박스 식별 룰:
@@ -575,9 +731,11 @@ class SpigenBuilder:
           - date   : 나머지 중 X 좌표 큰 쪽 (우측 하단)
 
         cover 외 슬라이드 OID 리스트도 반환.
+        data: 이미 읽은 read_presentation 결과(부분 교체가 넘김) — 없으면 읽는다.
         Returns: (cover_oids: tuple of 3, other_slide_oids: list)
         """
-        data = _gwscli(["slides", "read_presentation", "--presentationId", presentation_id], read=True)
+        if data is None:
+            data = _gwscli(["slides", "read_presentation", "--presentationId", presentation_id], read=True)
         slides = data.get("slides", [])
         if not slides:
             raise RuntimeError("템플릿에 슬라이드가 없음 — 최소 cover 1장 필요")
@@ -740,18 +898,230 @@ class SpigenBuilder:
             "tables": [oid for _, oid in tables],
         }
 
-    def _next(self):
+    def _next(self, key=None):
         """콘텐츠 슬라이드용 (oid, idx) 반환 후 카운터 증가.
 
         모든 콘텐츠 슬라이드가 여기를 지나므로, eyebrow 없는 슬라이드가 끼면
         직전 eyebrow 기록을 비운다 (_make_slide_with_header가 자기 eyebrow로 다시 채움).
+        key: 장 key (V2.5) — slide objectId에 들어가 나중에 이 장만 교체할 수 있다.
+        부분 교체 중이면 이 장을 덱에 보낼지와 들어갈 자리를 _patch_slide가 정한다.
         """
-        oid = _uid()
+        if key is None:
+            oid = _uid()
+        else:
+            _check_slide_key(key)
+            if key in self._keys:
+                raise ValueError(f"장 key {key!r}를 두 장에 썼습니다 — 장마다 다른 key를 준다")
+            self._keys.add(key)
+            oid = _slide_oid(key)
         idx = 1 + self._n   # 커버(0) 뒤에 순서대로 삽입
         self._n += 1
         self._last_eyebrow = ""
         self.content_top = HDR_CONTENT_TOP
+        if self._patch is not None:
+            idx = self._patch_slide(oid, key)
         return oid, idx
+
+    # ── 부분 교체 (V2.5) ────────────────────────────────────────────
+    # 그리기 코드는 전체 빌드와 똑같이 돈다. 장마다 _next에서
+    #   · 대상 장(replace·insert) → 요청을 진짜 목록(P["real"])에 쌓고, 덱에서 들어갈 자리와 앞 장 아이브로우를 정한다
+    #   · 나머지 장 → 요청을 버리는 목록에 쌓는다(그리기만 하고 보내지 않음, 업로드도 없음)
+    # 자리 계산은 보낼 순서 그대로 흉내 낸 장 순서(P["seq"])로 한다 — 새 장을 옛 장 자리에 끼우고,
+    # 옛 장은 새 장이 다 그려진 뒤 맨 끝에 지운다.
+
+    def _start_patch(self, replace, insert, slide_ids):
+        replace, insert = list(dict.fromkeys(replace)), list(dict.fromkeys(insert))
+        for k in [k for k in replace if k != "cover"] + insert:
+            _check_slide_key(k)
+        deck = _read_deck(self.pid)
+        ids = [d["id"] for d in deck]
+        found = {}                       # key → 덱의 slide id 목록
+        for d in deck:
+            if d["key"]:
+                found.setdefault(d["key"], []).append(d["id"])
+        problems = []
+        for k, sid in slide_ids.items():
+            _check_slide_key(k)
+            if sid not in ids:
+                problems.append(f"slide_ids['{k}'] = {sid}: 덱에 이 id의 장이 없습니다.")
+            found[k] = [sid]
+        for k in replace:
+            if k == "cover":
+                continue
+            if k in insert:
+                problems.append(f"'{k}': replace와 insert에 둘 다 있습니다 — 덱에 있으면 replace, 없으면 insert.")
+            elif k not in found:
+                problems.append(
+                    f"replace '{k}': 덱에 이 key의 장이 없습니다 — Slides에서 지웠거나 복제·붙여넣기로 장 id가 바뀐 장입니다. "
+                    f"새로 넣을 장이면 insert=['{k}'], V2.5 전에 만든 덱이면 slide_ids={{'{k}': '<slide id>'}} "
+                    f"(deck_slides(pid)로 목록 확인).")
+        for k in insert:
+            if k == "cover":
+                problems.append("insert에 'cover'는 넣을 수 없습니다 — 표지 글은 replace=['cover'].")
+            elif k in found:
+                problems.append(f"insert '{k}': 덱에 이미 이 key의 장이 있습니다({found[k][0]}) — 고치려면 replace=['{k}'].")
+        for k in [k for k in replace + insert if k in found and len(found[k]) > 1]:
+            problems.append(f"'{k}': 덱에 이 key의 장이 {len(found[k])}장 있습니다({', '.join(found[k])}) — "
+                            "어느 장인지 정할 수 없습니다. 덱에서 하나만 남기세요.")
+        if problems:
+            raise SlidePatchError("[부분 교체 멈춤] 아무것도 보내지 않았습니다.\n  - " + "\n  - ".join(problems)
+                                  + "\n" + self._deck_listing(deck))
+        if "cover" in replace:
+            data = {"slides": [deck[0]["_page"]]}
+            self._cover_oids, _ = self._autodiscover_cover(self.pid, data=data)
+        self._patch = {
+            "replace": set(replace) - {"cover"}, "cover": "cover" in replace, "insert": set(insert),
+            "deck": deck, "ids": ids, "found": {k: v[0] for k, v in found.items()},
+            "eyebrow": {d["id"]: (d["eyebrow"], d["eyebrow_src"]) for d in deck},
+            "seq": list(ids),      # 보낼 순서대로 흉내 낸 덱의 장 순서
+            "drop": [],            # 새 장을 다 그린 뒤 지울 옛 장
+            "new": {},             # 이번에 그린 장 → 그 장의 아이브로우
+            "cur": {},             # key → 지금 덱에서의 id (이번에 그린 장이면 새 id)
+            "code": [],            # 코드가 그린 순서 [(key, oid)]
+            "plan": [],            # 보낼 장 설명
+            "real": [],            # 덱에 보낼 요청
+            "prev_eyebrow": "",
+        }
+        self.reqs = self._patch["real"]
+        print(f"[부분 교체] 덱 {len(deck)}장 읽음 — 교체 {replace or '-'} / 삽입 {insert or '-'}")
+
+    @staticmethod
+    def _deck_listing(deck):
+        lines = ["  덱 장 목록 (몇 번째 · slide id · key · 아이브로우 · 제목):"]
+        for d in deck:
+            lines.append(f"    {d['index']:>2}. {d['id']}  key={d['key'] or '-'}  "
+                         f"{d['eyebrow'] or '-'}({d['eyebrow_src']})  {d['label']}")
+        return "\n".join(lines)
+
+    def _patch_slide(self, oid, key):
+        """부분 교체 중 장 하나 — 보낼 장이면 덱 안 자리(insertionIndex)를 돌려주고, 아니면 요청을 버리게 한다."""
+        P = self._patch
+        P["code"].append((key, oid))
+        if key is None or (key not in P["replace"] and key not in P["insert"]):
+            self.reqs = []            # 이 장은 그리기만 하고 버린다
+            P["prev_eyebrow"] = ""
+            return 0
+        self.reqs = P["real"]
+        seq, drop = P["seq"], P["drop"]
+        if key in P["replace"]:
+            old = P["found"][key]
+            pos = seq.index(old)
+            drop.append(old)
+            how = "교체"
+        else:
+            if len(P["code"]) == 1:
+                anchor, after = seq[0], "표지"
+            else:
+                pkey = P["code"][-2][0]
+                if pkey is None:
+                    raise SlidePatchError(
+                        f"[부분 교체 멈춤] insert '{key}': 코드에서 바로 앞에 그리는 장에 key가 없어 덱에서 끼울 자리를 "
+                        "찾을 수 없습니다 — 그 장에 key=를 주세요(V2.5 전 덱이면 slide_ids에 그 장 id도). 아무것도 보내지 않았습니다.")
+                anchor, after = P["cur"].get(pkey) or P["found"].get(pkey), pkey
+                if anchor not in seq:
+                    raise SlidePatchError(
+                        f"[부분 교체 멈춤] insert '{key}': 바로 앞 장 '{pkey}'이 덱에 없습니다 — 그 장도 insert에 넣거나 "
+                        "덱을 확인하세요. 아무것도 보내지 않았습니다.\n" + self._deck_listing(P["deck"]))
+            pos = seq.index(anchor) + 1
+            how = f"삽입('{after}' 뒤)"
+        seq.insert(pos, oid)
+        P["cur"][key] = oid
+        j = pos - 1
+        while j > 0 and seq[j] in drop:     # 앞 장이 곧 지울 옛 장이면 그 앞 장
+            j -= 1
+        prev = seq[j]
+        if j == 0:
+            prev_eb, src = "", "표지"
+        elif prev in P["new"]:
+            prev_eb, src = P["new"][prev], "이번에 그린 장"
+        else:
+            prev_eb, src = P["eyebrow"][prev]
+        P["prev_eyebrow"] = prev_eb
+        P["new"][oid] = ""
+        P["plan"].append({"key": key, "oid": oid, "old": P["found"].get(key) if how == "교체" else None,
+                          "how": how, "prev": prev_eb, "prev_src": src, "head": "아이브로우 없는 장"})
+        return pos
+
+    def _patch_note_header(self, oid, eyebrow_key, first, continuing, draw_title, forced):
+        """보낼 장의 머리 판단을 기록 (계획 출력·다음 장의 앞 장 아이브로우)."""
+        P = self._patch
+        if oid not in P["new"]:
+            return
+        P["new"][oid] = eyebrow_key
+        if continuing:
+            head = "이어지는 장 — 제목·막대 없음"
+        elif draw_title and first:
+            head = "주제 첫 장 — 막대+제목"
+        elif draw_title:
+            head = "제목만(아이브로우 없음)"
+        else:
+            head = "제목 없음"
+        if forced is not None:
+            head += f" (topic_start={forced} 지정)"
+        P["plan"][-1]["head"] = head
+
+    def _flush_patch(self, dry_run):
+        P = self._patch
+        self.reqs = P["real"]
+        drawn = [k for k, _ in P["code"] if k]
+        problems = []
+        for k in sorted(P["replace"] | P["insert"]):
+            if k not in drawn:
+                problems.append(f"'{k}': 코드에 key='{k}'로 그리는 장이 없습니다.")
+        missing = [k for k in drawn if k not in P["insert"] and k not in P["found"]]
+        if missing:
+            problems.append(
+                f"코드에는 있는데 덱에 없는 장: {', '.join(missing)} — Slides에서 지운 장이면 코드에서 빼고, "
+                f"새로 넣을 장이면 insert에 넣어 다시 실행하세요. V2.5 전에 만든 덱이면 이 장들의 id도 "
+                f"slide_ids에 넣거나 key를 빼세요.")
+        in_deck = [k for k in drawn if k in P["found"]]
+        deck_order = sorted(in_deck, key=lambda k: P["ids"].index(P["found"][k]))
+        if deck_order != in_deck:
+            problems.append(
+                "장 순서가 코드와 다릅니다 — 코드: " + " → ".join(in_deck) + " / 덱: " + " → ".join(deck_order)
+                + ". Slides에서 순서를 바꾼 것이면 코드의 장 순서를 덱에 맞춘 뒤 다시 실행하세요.")
+        if problems:
+            raise SlidePatchError("[부분 교체 멈춤] 아무것도 보내지 않았습니다.\n  - " + "\n  - ".join(problems)
+                                  + "\n" + self._deck_listing(P["deck"]))
+        extra = sorted(k for k in P["found"] if k not in drawn)
+        if extra:
+            print(f"[부분 교체] 덱에는 있고 코드에는 없는 key 장(그대로 둠): {', '.join(extra)}")
+
+        drop = set(P["drop"])
+        final = [o for o in P["seq"] if o not in drop]
+        if P["cover"]:
+            print("[부분 교체] 표지: 글 다시 쓰기 (같은 장)")
+        for p in P["plan"]:
+            where = f"{final.index(p['oid']) + 1}번째 장"
+            ids = f"{p['old']} → {p['oid']}" if p["old"] else p["oid"]
+            print(f"[부분 교체] {p['key']}: {where} {p['how']} ({ids}) · 앞 장 아이브로우 "
+                  f"'{p['prev'] or '-'}'({p['prev_src']}) → {p['head']}")
+        deletes = [{"deleteObject": {"objectId": o}} for o in P["drop"]]
+        n_warn = self._validate()
+        if dry_run:
+            print(f"[dry-run] 요청 {len(self.reqs) + len(deletes)}개, 좌표 경고 {n_warn}개 — 보내지 않음")
+            return True
+        if not self.reqs and not deletes:
+            print("[부분 교체] 보낼 장이 없습니다.")
+            return True
+        if not self._send_reqs():
+            print("[부분 교체] 새 장을 다 그리지 못해 옛 장은 지우지 않았습니다 — 덱에 덜 그려진 새 장이 남았는지 확인하세요: "
+                  + ", ".join(p["oid"] for p in P["plan"]))
+            return False
+        if deletes:
+            self.reqs = deletes
+            if not self._send_reqs():
+                print("[부분 교체] 새 장은 들어갔지만 옛 장 지우기가 실패했습니다: " + ", ".join(P["drop"]))
+                return False
+        after = [s["objectId"] for s in _gwscli(
+            ["slides", "read_presentation", "--presentationId", self.pid, "--fields", "slides.objectId"],
+            read=True).get("slides", [])]
+        if after != final:
+            print("[부분 교체] 보낸 뒤 장 순서가 예상과 다릅니다 — 덱을 열어 확인하세요.\n"
+                  f"  예상: {final}\n  실제: {after}")
+            return False
+        print(f"[부분 교체] 완료 — {len(P['plan'])}장 보냄, 나머지 {len(final) - len(P['plan'])}장은 그대로")
+        return True
 
     # ── 기본 프리미티브 ────────────────────────────────────────────
 
@@ -965,7 +1335,12 @@ class SpigenBuilder:
 
         V5.9: title + subtitle 합계 2줄 이내 강제.
               합계 3줄 이상이면 subtitle 자동 제거, title도 2줄 초과면 트림.
+        부분 교체 중에는 replace에 "cover"가 있을 때만 표지 글을 다시 쓴다(없으면 표지는 그대로).
         """
+        if self._patch is not None:
+            if not self._patch["cover"]:
+                return
+            self.reqs = self._patch["real"]
         # V5.9 가드: title + subtitle 합계 2줄 이내
         title_lines = title.count("\n") + 1
         sub_lines = (subtitle.count("\n") + 1) if subtitle else 0
@@ -1171,7 +1546,7 @@ class SpigenBuilder:
         self._text(nb, no_body)
         self._style(nb, 13)
 
-    def checklist(self, heading, items, eyebrow="", topic_start=None):
+    def checklist(self, heading, items, eyebrow="", topic_start=None, key=None):
         """체크리스트 슬라이드: 헤더 + 항목 목록.
 
         V5.9: 헤더 생성을 _make_slide_with_header로 통일 — 좌표 일관성 자동 보장.
@@ -1183,7 +1558,7 @@ class SpigenBuilder:
             topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
         oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
-                                           topic_start=topic_start)
+                                           topic_start=topic_start, key=key)
 
         # V5.7: 콘텐츠 시작 y=100, 끝 y=373 (위·아래 32pt 빈 여백 대칭)
         content_y_start = 100
@@ -1209,7 +1584,7 @@ class SpigenBuilder:
             # V5.8: card title 위계(10.5)와 일관 (13→10.5)
             self._style(txt, 10.5, color=self.c["dim"] if done else self.c["fg"])
 
-    def numbered_steps(self, heading, items, eyebrow="", topic_start=None):
+    def numbered_steps(self, heading, items, eyebrow="", topic_start=None, key=None):
         """순서 안내 슬라이드 — 01-NN 숫자 라벨 + 항목 텍스트.
 
         의도: "이 순서대로 따라해라". checklist(점검)와 의도 분리.
@@ -1229,7 +1604,7 @@ class SpigenBuilder:
             topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
         oid = self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
-                                           topic_start=topic_start)
+                                           topic_start=topic_start, key=key)
         content_y_start = 100
         content_y_end = 373
         n = max(len(items), 1)
@@ -1321,7 +1696,7 @@ class SpigenBuilder:
         })
         return oid
 
-    def _make_slide_with_header(self, heading="", eyebrow="", topic_start=None):
+    def _make_slide_with_header(self, heading="", eyebrow="", topic_start=None, key=None):
         """V5.9 단일 진입점 — 모든 슬라이드 생성의 공통 헤더 함수.
 
         모든 콘텐츠 슬라이드 메서드 (start_slide / checklist / conclusion 등)는
@@ -1350,7 +1725,9 @@ class SpigenBuilder:
         반환: 슬라이드 OID
         """
         prev_eyebrow = self._last_eyebrow or ""
-        oid, idx = self._next()
+        oid, idx = self._next(key)
+        if self._patch is not None:
+            prev_eyebrow = self._patch["prev_eyebrow"]   # 부분 교체: 덱에서 읽은 바로 앞 장의 아이브로우
         self._slide(oid, idx)
         self._bg(oid)
         eyebrow_key = (eyebrow or "").strip()
@@ -1361,8 +1738,10 @@ class SpigenBuilder:
             first, continuing = bool(topic_start), not topic_start
         draw_title = bool(heading) and not continuing
         draw_bar = draw_title and first
+        if self._patch is not None:
+            self._patch_note_header(oid, eyebrow_key, first, continuing, draw_title, topic_start)
         if eyebrow:
-            eb = _uid()
+            eb = EYEBROW_OID_PREFIX + uuid.uuid4().hex[:12]   # 표시: 부분 교체 때 덱에서 이 장의 주제를 읽는다
             self._shape(oid, eb, *HDR_EYEBROW)
             self._text(eb, eyebrow)
             self._style(eb, 8, bold=True, color=self.c["accent"], align="END")
@@ -1379,20 +1758,22 @@ class SpigenBuilder:
         self._current_slide = oid
         return oid
 
-    def start_slide(self, heading="", eyebrow="", topic_start=None):
+    def start_slide(self, heading="", eyebrow="", topic_start=None, key=None):
         """자유 레이아웃 슬라이드 시작 — _make_slide_with_header 의 public 진입점.
 
         eyebrow: 오른쪽 위 8pt bold accent 메타 (선택). 같은 주제의 장들은 같은 문자열로.
         heading: 22pt bold 슬라이드 타이틀 (주제가 이어지는 장에서는 그리지 않음)
         topic_start: 주제 첫 장 여부.
             None = 직전 콘텐츠 장과 eyebrow가 다르면 첫 장(막대+제목), 같으면 이어지는 장(eyebrow만)
+                   (부분 교체 때는 덱에서 읽은 바로 앞 장과 비교)
             True·False = 강제
+        key: 장 이름(영문·숫자·_) — 나중에 이 장만 교체할 때 부른다(SpigenBuilder replace·insert).
 
         반환: 슬라이드 OID. 이후 빌딩 블록(card/flow_step/compare_pair 등) 자유 호출.
         내용 시작 y는 self.content_top (제목 있는 장 100 / 이어지는 장 46).
         """
         return self._make_slide_with_header(heading=heading, eyebrow=eyebrow,
-                                            topic_start=topic_start)
+                                            topic_start=topic_start, key=key)
 
     def card(self, x, y, w, h, title="", body="", label="", primary=False,
              emphasis=None, footer_label="", footer_body=""):
@@ -1715,7 +2096,7 @@ class SpigenBuilder:
         return oid
 
     def conclusion(self, metric, caption="", details=None, heading="", eyebrow="",
-                   topic_start=None):
+                   topic_start=None, key=None):
         """결론 슬라이드 — mk_conclusion_detail 시트 양식 직접 재현.
 
         좌측: 큰 메트릭(56pt ORANGE) + 캡션(9pt dim)
@@ -1731,7 +2112,7 @@ class SpigenBuilder:
             eyebrow:  오른쪽 위 메타 (선택)
             topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제
         """
-        self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start)
+        self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start, key=key)
         sid = self._current_slide
 
         # 좌측 큰 메트릭 (56pt ORANGE bold)
@@ -2135,6 +2516,18 @@ class SpigenBuilder:
     #   ② 변환 덱을 읽어 키별 contentUrl을 받고(하나라도 없으면 중단)
     #   ③ 읽은 직후 자리표시를 contentUrl로 바꿔 보낸다(URL은 8~13분 뒤 만료).
 
+    def _local_video_ref(self, path):
+        """로컬 영상 → createVideo에 넣을 자리표시 id. 올리기는 flush 때(dry-run·보내지 않는 장은 올리지 않음)."""
+        path = os.path.abspath(os.path.expanduser(path or ""))
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"넣을 파일이 없습니다: {path}")
+        for ph, p in self._local_vids.items():
+            if p == path:
+                return ph
+        ph = f"{_LOCAL_VID_PREFIX}{len(self._local_vids) + 1}"
+        self._local_vids[ph] = path
+        return ph
+
     def _local_image_ref(self, path):
         """로컬 이미지 → createImage에 넣을 자리표시 URL."""
         path = os.path.abspath(os.path.expanduser(path))
@@ -2248,15 +2641,16 @@ class SpigenBuilder:
             }
         })
 
-    def full_image(self, url=None, heading="", eyebrow="", caption="", topic_start=None, path=None):
+    def full_image(self, url=None, heading="", eyebrow="", caption="", topic_start=None, path=None, key=None):
         """이미지 중심 슬라이드 — 헤더(선택) + 콘텐츠 영역 가득 이미지.
 
         heading 없으면 풀블리드(720×405), 있으면 콘텐츠 영역(y=100~373)에 배치.
         caption: 이미지 아래 작은 출처/설명 (헤더 있는 경우만).
         topic_start: 주제 막대 — None 자동(직전 장과 eyebrow 비교) / True·False 강제 (헤더 있는 경우만).
+        key: 장 이름 — start_slide와 같음.
         """
         if heading or eyebrow:
-            self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start)
+            self.start_slide(heading=heading, eyebrow=eyebrow, topic_start=topic_start, key=key)
             img_h = 273 - (14 if caption else 0)
             self.image(url, 48, 100, 624, img_h, path=path)
             if caption:
@@ -2265,7 +2659,7 @@ class SpigenBuilder:
                 self._text(co, caption)
                 self._style(co, 7.5, color=self.c["dim"])
         else:
-            oid, idx = self._next()
+            oid, idx = self._next(key)
             self._slide(oid, idx)
             self._bg(oid)
             self._current_slide = oid
@@ -2303,7 +2697,7 @@ class SpigenBuilder:
             h = round(w * 9 / 16, 1)
         if w is None:
             w = round(h * 16 / 9, 1)
-        fid = drive_id or self._upload_local(path)
+        fid = drive_id or self._local_video_ref(path)   # 로컬 영상은 flush 때 올린다
         vid = _uid()
         self.reqs.append({
             "createVideo": {
@@ -2368,17 +2762,39 @@ class SpigenBuilder:
                 print(f"  ... +{len(warnings) - 8}개")
         return len(warnings)
 
-    def flush(self):
-        self._validate()
+    def flush(self, dry_run=False):
+        """쌓인 요청을 보낸다. dry_run=True면 좌표 검사·보낼 내용만 출력하고 아무것도 보내거나 올리지 않는다.
+        부분 교체(replace·insert)면 덱과 코드가 맞는지 확인한 뒤 새 장 → 옛 장 지우기 순으로 보내고,
+        보낸 뒤 장 순서가 예상과 같은지 다시 읽어 확인한다."""
+        if self._patch is not None:
+            return self._flush_patch(dry_run)
+        n_warn = self._validate()
+        if dry_run:
+            print(f"[dry-run] 요청 {len(self.reqs)}개, 좌표 경고 {n_warn}개 — 보내지 않음")
+            return True
         return self._send_reqs()
 
     def _send_reqs(self):
         """쌓인 요청을 묶음(개수·길이 기준)으로 보낸다.
-        로컬 이미지가 있으면 먼저 변환 덱에서 주소를 받아, 읽은 직후 자리표시를 채워 보낸다."""
+        로컬 영상은 먼저 촬영 파일 폴더에 올리고, 로컬 이미지는 변환 덱에서 주소를 받아
+        읽은 직후 자리표시를 채워 보낸다."""
         reqs, self.reqs = self.reqs, []
 
         def is_local(r):
             return str((r.get("createImage") or {}).get("url", "")).startswith(_LOCAL_IMG_PREFIX)
+
+        def is_local_vid(r):
+            return str((r.get("createVideo") or {}).get("id", "")).startswith(_LOCAL_VID_PREFIX)
+
+        vid_ids = {}
+        for ph in sorted({r["createVideo"]["id"] for r in reqs if is_local_vid(r)}):
+            try:
+                vid_ids[ph] = self._upload_local(self._local_vids[ph])
+            except GwscliSetupError:
+                raise
+            except (RuntimeError, OSError) as e:
+                print(f"[오류] 로컬 영상을 올리지 못해 이번 flush는 아무것도 보내지 않았습니다(덱은 그대로): {e}")
+                return False
 
         paths = sorted({self._local_imgs[r["createImage"]["url"]] for r in reqs if is_local(r)})
         urls, read_at = {}, None
@@ -2392,6 +2808,9 @@ class SpigenBuilder:
                 return False
 
         def fill(r):
+            if is_local_vid(r):
+                cv = r["createVideo"]
+                return {"createVideo": {**cv, "id": vid_ids[cv["id"]]}}
             if not is_local(r):
                 return r
             ci = r["createImage"]

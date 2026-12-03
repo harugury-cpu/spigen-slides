@@ -5,7 +5,7 @@ license: MIT
 metadata:
   category: productivity
   locale: ko-KR
-  phase: v2.4.0
+  phase: v2.5.0
 ---
 
 # spigen-slides (V2.1 — 기획 강화 / 디자인 자유 / 출력만 고정)
@@ -21,6 +21,7 @@ metadata:
 V2.2는 **실물 촬영**을 더했다 — 직접 봐야 믿기는 장면은 AI가 실제 화면을 찍어(스크린샷·짧은 영상) 장표에 넣는다(Step 2 촬영 제안 → Step 2.5).
 V2.3은 **앱스크립트 촬영**을 더했다 — 웹앱·사이드바 같은 액자 안 조작, 편집기는 다른 창에서 실행하고 시트만 녹화, 기다린 시간은 영상에서 자동으로 줄인다(Step 2.5 "앱스크립트 찍기").
 V2.4는 **구글 공식 CLI `gwscli`로 전환**했다 — 2027-02-01부터 AI는 Workspace를 공식 CLI·MCP로만 다뤄야 한다. 처음 쓰는 PC는 Step 0에서 1회 설정하고, 로컬 이미지는 링크 공개 없이 들어간다(PPTX 변환 경로).
+V2.5는 **지정한 장만 교체·삽입**을 더했다 — 사용자가 Slides에서 손댄 덱도 손댄 것은 그대로 두고 바꿀 장만 다시 그린다("수정 요청").
 
 V2.1의 업데이트 범위는 **기획**이다. 더 많은 장식 규칙을 추가하는 것이 아니라, 빌드 전에 "이 덱이 무엇을 설득하는지", "각 장표가 왜 필요한지", "이 내용을 어떤 물리적 화면으로 보여줘야 하는지"를 더 엄격히 결정한다.
 
@@ -36,6 +37,7 @@ Step 2.5 실물 촬영 → AI가 찍힌 화면을 직접 보고 확인   (촬영
 Step 3. 슬라이드별 브리프 작성 → 사용자 승인   ← 내용 충실도의 원천
 Step 4. 빌드 (저수준 그리기 API로 자유 배치, 찍은 파일은 path로 삽입)
 Step 5. 썸네일 채점 (깨짐만 점검, 최대 1회 수정) → 링크 전달
+수정 요청 → 전체 재빌드 / 지정한 장만 교체·삽입 (사용자가 손댄 덱이면 지정한 장만)
 ```
 
 ---
@@ -329,15 +331,16 @@ for f in ["spigen_build.py", "spigen_lib.py", "spigen_tokens.py",
           "spigen_models.py", "spigen_layout.py"]:
     shutil.copy2(os.path.join(SKILL_DIR, f), f"/tmp/{f}")
 sys.path.insert(0, "/tmp")
-from spigen_build import SpigenBuilder, load_pid, save_pid
+from spigen_build import SpigenBuilder, load_pid, save_pid, deck_slides
 import spigen_lib as lib
 
 BUILD_NAME, THEME = "my_deck", "dark"   # 같은 BUILD_NAME = 같은 URL에 누적 수정
 
-def build():
+def build(replace=(), insert=(), dry_run=False):   # replace·insert: '수정 요청'의 지정한 장만 (비우면 전체 빌드)
     lib.set_theme(THEME)
     pid = load_pid(BUILD_NAME, THEME)
-    b = SpigenBuilder("(제목)", theme=THEME, presentation_id=pid)
+    b = SpigenBuilder("(제목)", theme=THEME, presentation_id=pid,
+                      replace=replace, insert=insert)
     if pid is None:
         save_pid(BUILD_NAME, THEME, b.pid)
 
@@ -348,7 +351,8 @@ def build():
     # 주제 첫 장 = 막대 + 제목. 같은 주제가 이어지는 장은 같은 eyebrow를 주면 제목·막대 없이 아이브로우만 남고
     # (heading을 넘겨도 안 그림), 내용은 제목 자리부터 — 좌표는 b.content_top(첫 장 100 / 이어지는 장 46)에서 시작.
     # 주제 경계를 직접 정하려면 topic_start=True/False (자동 판단보다 우선, checklist·full_image 등도 같은 인자).
-    b.start_slide(heading="(명사형 제목)", eyebrow="CATEGORY")   # topic_start=None(자동)
+    # key: 장 이름(영문·숫자·_, 장마다 다르게) — 덱의 장 id에 들어가 나중에 이 장만 다시 그릴 수 있다.
+    b.start_slide(heading="(명사형 제목)", eyebrow="CATEGORY", key="intro")   # topic_start=None(자동)
     sid = b._current_slide   # _hline/_vline/_rect 의 첫 인자로 사용
 
     # ── 그리기 프리미티브 (이걸로 무엇이든 자유롭게 구성) ──
@@ -371,7 +375,7 @@ def build():
     # 영상 — 촬영한 mp4(path). w·h는 result.json의 width·height 비율로 맞춘다. 링크 공개 없이 Drive 파일 id로 들어간다.
     b.video(path="capture/order_action.mp4", x=48, y=110, w=400, h=131)   # autoplay=True: 발표 때 소리 없이 자동 재생
 
-    ok = b.flush()
+    ok = b.flush(dry_run=dry_run)   # dry_run=True: 좌표 검사·보낼 내용만 출력 (보내지·올리지 않음)
     if ok:
         print(f"https://docs.google.com/presentation/d/{b.pid}/edit")
 
@@ -381,7 +385,9 @@ if __name__ == "__main__":
 
 빌드 규칙:
 - `theme="dark"` 기본 — light는 사용자가 명시할 때만. 테마는 Q4로 묻는다.
-- in-place: 같은 `BUILD_NAME`은 같은 URL에 누적 수정한다. `clear_pid()` 금지. 수정 빌드는 항상 **전체 슬라이드 코드**로 실행한다(in-place는 표지 외 전량 재생성이므로 일부만 빌드하면 나머지가 사라진다).
+- 같은 `BUILD_NAME`은 같은 URL의 덱을 고친다. `clear_pid()` 금지. 전체 재빌드는 표지 외 전 장을 지우고 코드의 장을 모두 다시 그리므로 **전체 슬라이드 코드**로 실행한다. 일부 장만 바꿀 때는 아래 "수정 요청"의 지정한 장만 교체·삽입을 쓴다.
+- 콘텐츠 장마다 `key=`를 준다(`start_slide`·`full_image` 등 장을 만드는 함수). 장 그리기 코드는 장 순서대로 한 파일에 둔다 — 수정 요청 때 이 코드가 그대로 쓰인다.
+- `dry_run=True`는 이미 있는 덱에서 쓴다(덱이 없으면 `SpigenBuilder`가 템플릿을 복사해 새 덱부터 만든다).
 - 색은 반드시 dict. 좌표는 캔버스·콘텐츠 영역 안에서.
 
 ---
@@ -411,11 +417,51 @@ printf 'ALLOW_ONCE\n' | gwscli drive trash_file --fileId <id>
 
 ---
 
+## 수정 요청 — 전체 재빌드 / 지정한 장만 (★ V2.5)
+
+목표: 사용자가 Slides에서 손댄 것은 그대로 남고, 바꿔 달라는 장만 바뀐다.
+
+**고르는 기준**
+
+| 상황 | 쓰는 방식 |
+|------|------|
+| 덱을 받은 뒤 사용자가 Slides에서 손댄 덱 — 사진·영상을 넣음, 글을 고침, 장을 추가함 | 지정한 장만 |
+| "이 장만 / N번 장만 고쳐줘", "여기 뒤에 한 장 넣어줘"처럼 일부 장만 바꾸는 요청 | 지정한 장만 |
+| 사용자가 아직 손대지 않은 덱을 통째로 다시 그림 (Step 5 수정 포함) | 전체 재빌드 |
+| 덱 전체 구성·순서를 다시 짬 | 전체 재빌드 — 사용자가 손댄 덱이면 손댄 것이 지워진다고 먼저 알리고 승인받은 뒤 |
+
+손댔는지 확실하지 않으면 지정한 장만 쓴다(손댄 것이 남는 쪽). `deck_slides(pid)`의 목록에서 `key=-`인 장은 빌더가 그리지 않은 장(사람이 넣은 장)이다.
+
+**사용법** — 장 그리기 코드는 전체 빌드 그대로 두고, 다시 그릴 장의 key만 넘긴다. 그 장만 덱에 들어가고, 나머지 장은 그리기만 하고 보내지 않아 장 id·사진·글이 그대로 남는다.
+
+```python
+build(replace=["result"], dry_run=True)   # 먼저 확인: 몇 번째 장을 바꾸는지, 앞 장 아이브로우, 제목을 그릴지
+build(replace=["result"])                 # result 장만 제자리 교체 (같은 자리에 새 장 → 옛 장 1장만 지움)
+build(insert=["risk"])                    # 코드에 새로 넣은 risk 장을, 코드에서 바로 앞에 그리는 장의 바로 뒤에 끼움
+build(replace=["cover"])                  # 표지 글만 다시 씀 (넣지 않으면 표지는 그대로)
+```
+
+dry-run 출력 예: `[부분 교체] result: 4번째 장 교체 (sk_result-… → sk_result-…) · 앞 장 아이브로우 '1) 문제'(표시) → 이어지는 장 — 제목·막대 없음`. 읽고 의도와 맞으면 실제로 보낸다. 보낸 뒤 빌더가 덱의 장 순서를 다시 읽어 예상과 같은지 확인하고, 바뀐 장은 Step 5처럼 썸네일로 본다.
+
+- **주제가 이어지는 장인지** — 새 장 바로 앞 장을 덱에서 읽어 그 장의 아이브로우와 비교한다(전체 빌드와 같은 규칙). 앞 장이 사람이 넣은 장이라 아이브로우가 없으면 주제 첫 장으로 그린다. 출력의 판단이 의도와 다르면 그 장에 `topic_start=True/False`를 준다(자동 판단보다 우선).
+- **손댄 장 자체를 다시 그릴 때** — 교체는 그 장을 코드대로 새로 그린다. 먼저 그 장의 지금 글을 읽어 코드에 옮긴 뒤 교체한다. 사용자가 그 장에 넣은 사진·영상이 있으면 새 장에는 들어가지 않으니, 교체 전에 사용자에게 알리고 그 자리를 어떻게 할지 정한다.
+  ```bash
+  gwscli slides read_slide_page --presentationId <PID> --pageId <SID> --fields "pageElements(objectId,transform,shape.text.textElements.textRun.content,image.contentUrl,video.id)" < /dev/null
+  ```
+- **`[부분 교체 멈춤]`이 나오면** 덱이 코드와 어긋난 것이고 보낸 요청은 0건이다. 메시지에 무엇이 다른지와 덱 장 목록이 있다.
+  - 덱에 없는 장 → 사용자가 지운 장이면 코드에서 뺀다(사용자 확인), 새로 넣을 장이면 `insert`에 넣는다.
+  - 장 순서가 다름 → 사용자가 옮긴 순서에 맞춰 코드의 장 순서를 바꾼다.
+  - 같은 key 장이 2장 → 어느 장을 남길지 사용자에게 묻는다.
+- **pid** — `load_pid`가 None이면(임시 폴더가 비었거나 다른 PC) 덱 URL의 `/d/<id>/` 부분을 `presentation_id`로 넘긴다. 장 key는 덱의 장 id에 들어 있어 덱만 있으면 어느 PC에서든 같은 장을 찾는다.
+- **V2.5 전에 만든 덱**(장 id에 key가 없음) — `deck_slides(pid)`로 목록(몇 번째·장 id·아이브로우·제목)을 보고, 코드에서 key를 붙인 장마다 그 장 id를 `SpigenBuilder(..., slide_ids={"result": "<장 id>"})`로 넘긴다(다시 그릴 장, 삽입이면 바로 앞 장도). 한 번 교체한 장은 새 id에 key가 들어가 다음부터 `slide_ids` 없이 찾는다. 표시 없는 장은 제목 줄 위의 작은 한 줄 글을 아이브로우로 읽는다(출력에 `(위치)`).
+
+---
+
 ## 레퍼런스
 
 | 파일 | 용도 |
 |------|------|
-| `spigen_build.py` | 빌더 — cover / start_slide / 그리기 프리미티브(text·stat·divider·_hline·_vline·_rect·image·full_image·video) / flush |
+| `spigen_build.py` | 빌더 — cover / start_slide / 그리기 프리미티브(text·stat·divider·_hline·_vline·_rect·image·full_image·video) / flush(dry_run) / 지정한 장만 교체·삽입(replace·insert·slide_ids) / deck_slides |
 | `spigen_capture.js` | 실물 촬영 — Chrome·Edge를 설치 없이 조종해 시나리오대로 스크린샷·영상(Step 2.5) |
 | `spigen_tokens.py` | 색·폰트·캔버스 토큰 |
 | `spigen_pid_guard.py` | in-place PID 안정성 확인 (expect-stable / assert-stable) |
