@@ -2722,32 +2722,64 @@ class SpigenBuilder:
           1. 콘텐츠 영역 초과 (y + h > 373, 캔버스 밖 또는 아래 32pt 여백 침범)
           2. 캔버스 우측 초과 (x + w > 720)
           3. 음수 좌표
+          4. 좁은 라벨 글상자 세로 줄바꿈 위험 (좌우 기본 안쪽 여백 14.4pt 고려)
 
         경고만 출력 (raise 안 함) — 빌드는 진행, 사용자가 결과로 판단.
         """
         warnings = []
+        tb_dims = {}
+        tb_text = {}
+        tb_size = {}
         for r in self.reqs:
             create = (r.get("createShape") or r.get("createLine")
                       or r.get("createImage") or r.get("createVideo"))
-            if not create:
+            if create:
+                ep = create.get("elementProperties", {})
+                tx = ep.get("transform", {})
+                sz = ep.get("size", {})
+                x = tx.get("translateX", 0) / 12700
+                y = tx.get("translateY", 0) / 12700
+                w = sz.get("width", {}).get("magnitude", 0) / 12700
+                h = sz.get("height", {}).get("magnitude", 0) / 12700
+                oid_full = create.get("objectId", "?")
+                oid = oid_full[:12]
+                if r.get("createShape", {}).get("shapeType") == "TEXT_BOX":
+                    tb_dims[oid_full] = (w, h)
+                if x < 0 or y < 0:
+                    warnings.append(f"shape {oid}: 음수 좌표 (x={x:.0f}, y={y:.0f})")
+                if x + w > 720:
+                    warnings.append(f"shape {oid}: 캔버스 우측 초과 (x+w={x+w:.0f} > 720)")
+                if y + h > 405:
+                    warnings.append(f"shape {oid}: 캔버스 하단 초과 (y+h={y+h:.0f} > 405)")
+                elif y + h > 373 + 0.5 and y < 373:  # 0.5 부동소수점 여유
+                    warnings.append(
+                        f"shape {oid}: 콘텐츠 영역 침범 (y+h={y+h:.0f} > 373, 아래 32pt 여백 위반)"
+                    )
                 continue
-            ep = create.get("elementProperties", {})
-            tx = ep.get("transform", {})
-            sz = ep.get("size", {})
-            x = tx.get("translateX", 0) / 12700
-            y = tx.get("translateY", 0) / 12700
-            w = sz.get("width", {}).get("magnitude", 0) / 12700
-            h = sz.get("height", {}).get("magnitude", 0) / 12700
-            oid = create.get("objectId", "?")[:12]
-            if x < 0 or y < 0:
-                warnings.append(f"shape {oid}: 음수 좌표 (x={x:.0f}, y={y:.0f})")
-            if x + w > 720:
-                warnings.append(f"shape {oid}: 캔버스 우측 초과 (x+w={x+w:.0f} > 720)")
-            if y + h > 405:
-                warnings.append(f"shape {oid}: 캔버스 하단 초과 (y+h={y+h:.0f} > 405)")
-            elif y + h > 373 + 0.5 and y < 373:  # 0.5 부동소수점 여유
+            ins = r.get("insertText")
+            if ins and ins.get("objectId") in tb_dims:
+                tb_text[ins["objectId"]] = ins.get("text", "")
+                continue
+            uts = r.get("updateTextStyle")
+            if uts and uts.get("objectId") in tb_dims:
+                fs = ((uts.get("style") or {}).get("fontSize") or {}).get("magnitude")
+                if fs and uts.get("objectId") not in tb_size:
+                    tb_size[uts["objectId"]] = fs
+
+        inset_x = HDR_TEXT_INSET * 2
+        for oid_full, (w, h) in tb_dims.items():
+            txt = tb_text.get(oid_full, "").strip()
+            size = tb_size.get(oid_full)
+            if not txt or not size or "\n" in txt or not (2 <= len(txt) <= 6):
+                continue
+            if h >= size * 2.4:
+                continue
+            need_w = sum(size * (0.95 if ord(c) > 127 else 0.58) for c in txt)
+            if w - inset_x < need_w:
                 warnings.append(
-                    f"shape {oid}: 콘텐츠 영역 침범 (y+h={y+h:.0f} > 373, 아래 32pt 여백 위반)"
+                    f"shape {oid_full[:12]}: 좁은 라벨 세로 줄바꿈 위험 ({txt!r}, "
+                    f"w={w:.0f}pt → 안쪽 {max(0.0, w - inset_x):.1f}pt < 필요 ~{need_w:.1f}pt, "
+                    f"최소 w>={int(need_w + inset_x + 2)}pt)"
                 )
         if warnings:
             print(f"[V5.9 검사] 경고 {len(warnings)}개:")
